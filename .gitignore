@@ -1,0 +1,7 @@
+# Generated site + data (rebuilt by .github/workflows/update-dashboard.yml)
+_site/
+data/markets.json
+
+__pycache__/
+*.pyc
+.DS_Store

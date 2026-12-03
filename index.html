@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PM Scope — Polymarket US markets under a volume threshold</title>
+<meta name="description" content="Top Polymarket US (Polymarket Exchange DCM) markets ranked by last session's trading volume, filtered to those below a volume threshold you set. Data from the official Daily Market Report and Time & Sales reports.">
+<link rel="stylesheet" href="assets/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%94%AD%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-row">
+    <div>
+      <h1>PM Scope</h1>
+      <p class="tagline">Polymarket US markets <strong>under your volume threshold</strong> — ranked by last session's trading volume.</p>
+    </div>
+    <nav class="header-links" aria-label="Sources">
+      <a href="https://www.polymarketexchange.com/daily-market-report.html" target="_blank" rel="noopener">Daily Market Report ↗</a>
+      <a href="https://www.polymarketexchange.com/time-and-sales.html" target="_blank" rel="noopener">Time &amp; Sales ↗</a>
+      <a id="repoLink" href="https://github.com/chrislin9/pm-scope" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- Data status + manual refresh -->
+  <section class="card status-card" aria-labelledby="statusHeading">
+    <div class="status-main">
+      <h2 id="statusHeading" class="sr-only">Data status</h2>
+      <p class="status-line">
+        <span id="freshnessPill" class="pill pill-loading">Loading data…</span>
+        <span id="dataDateText">Trade date: —</span>
+      </p>
+      <p id="freshnessDetail" class="muted small" aria-live="polite">Reading the latest generated snapshot…</p>
+    </div>
+    <div class="status-actions">
+      <button id="checkFreshBtn" type="button" class="btn btn-secondary">↻ Check for new data</button>
+      <a id="runWorkflowBtn" class="btn btn-primary" href="https://github.com/chrislin9/pm-scope/actions/workflows/update-dashboard.yml" target="_blank" rel="noopener">▶ Run update on GitHub</a>
+      <p class="muted small status-hint">If a newer trade date is available, run the update: on the GitHub page click <strong>Run workflow → Run workflow</strong>. Requires sign-in with write access to this repo. The site redeploys itself when the run finishes (usually a few minutes). Updates also run automatically twice a day.</p>
+    </div>
+  </section>
+
+  <!-- Controls -->
+  <section class="card controls" aria-labelledby="controlsHeading">
+    <h2 id="controlsHeading">Find top markets below a volume threshold</h2>
+    <div class="control-grid">
+      <div class="control control-wide">
+        <label for="thresholdInput">Volume must be <strong>below</strong></label>
+        <div class="threshold-row">
+          <span id="thresholdPrefix" class="threshold-prefix">$</span>
+          <input id="thresholdInput" type="text" inputmode="decimal" value="10000" autocomplete="off" spellcheck="false" aria-describedby="thresholdHelp">
+          <input id="thresholdSlider" type="range" min="2" max="6" step="0.01" value="4" aria-label="Volume threshold slider (log scale)">
+        </div>
+        <p id="thresholdHelp" class="muted small">Type a number, or shorthand like <code>10k</code> or <code>1.5m</code>. Slider is log-scale ($100 – $1,000,000). Example: <code>10k</code> lists the highest-volume markets still under $10,000 for the session.</p>
+        <div class="chips" role="group" aria-label="Threshold presets">
+          <button type="button" class="chip" data-threshold="1000">$1k</button>
+          <button type="button" class="chip" data-threshold="5000">$5k</button>
+          <button type="button" class="chip chip-active" data-threshold="10000">$10k</button>
+          <button type="button" class="chip" data-threshold="25000">$25k</button>
+          <button type="button" class="chip" data-threshold="100000">$100k</button>
+          <button type="button" class="chip" data-threshold="1000000">$1m</button>
+        </div>
+      </div>
+
+      <div class="control">
+        <span class="label" id="metricLabel">Volume measured as</span>
+        <div class="segmented" role="group" aria-labelledby="metricLabel">
+          <button type="button" id="metricDvBtn" class="seg seg-active" data-metric="dv">$ volume</button>
+          <button type="button" id="metricCvBtn" class="seg" data-metric="cv">Contracts</button>
+        </div>
+        <p class="muted small" id="metricHelp">$ volume = Σ price × quantity from Time &amp; Sales. Contracts = Daily Market Report volume.</p>
+      </div>
+
+      <div class="control">
+        <label for="minVolumeInput">Minimum volume (same units)</label>
+        <input id="minVolumeInput" type="text" inputmode="decimal" value="0" autocomplete="off" spellcheck="false">
+        <p class="muted small">Use to hide dust, e.g. <code>100</code>.</p>
+      </div>
+
+      <div class="control">
+        <label for="searchInput">Search market or symbol</label>
+        <input id="searchInput" type="search" placeholder="e.g. bitcoin, nfl, aec-nba…" autocomplete="off">
+      </div>
+
+      <div class="control">
+        <label for="limitSelect">Show top</label>
+        <select id="limitSelect">
+          <option value="25">25</option>
+          <option value="50">50</option>
+          <option value="100" selected>100</option>
+          <option value="250">250</option>
+          <option value="500">500</option>
+        </select>
+      </div>
+
+      <div class="control">
+        <label for="sortSelect">Sort by</label>
+        <select id="sortSelect">
+          <option value="volume" selected>Volume (high → low)</option>
+          <option value="trades">Trades (high → low)</option>
+          <option value="oi">Open interest (high → low)</option>
+        </select>
+        <label class="checkbox">
+          <input id="hideCombos" type="checkbox">
+          <span>Hide <code>crossd-*</code> combo contracts</span>
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <!-- Summary -->
+  <section class="stats-grid" aria-label="Summary">
+    <div class="card stat"><span class="stat-label">Trade date (session)</span><span class="stat-value" id="statDate">—</span><span class="stat-sub" id="statWindow">17:00 ET → 17:00 ET</span></div>
+    <div class="card stat"><span class="stat-label">Markets traded</span><span class="stat-value" id="statTraded">—</span><span class="stat-sub" id="statTotalVol">—</span></div>
+    <div class="card stat"><span class="stat-label" id="statMatchLabel">Below threshold</span><span class="stat-value" id="statMatch">—</span><span class="stat-sub" id="statMatchSub">—</span></div>
+    <div class="card stat"><span class="stat-label">Snapshot generated</span><span class="stat-value stat-value-small" id="statGenerated">—</span><span class="stat-sub" id="statFiles">—</span></div>
+  </section>
+
+  <!-- Results -->
+  <section class="card results" aria-labelledby="resultsHeading">
+    <div class="results-head">
+      <h2 id="resultsHeading">Top markets <span id="resultsSubtitle">below $10,000</span></h2>
+      <div class="results-actions">
+        <span id="resultsCount" class="muted" aria-live="polite"></span>
+        <button id="exportBtn" type="button" class="btn btn-secondary btn-small" disabled>Download CSV</button>
+      </div>
+    </div>
+    <div id="messageBox" class="message" role="status">Loading market data… this file holds every traded contract for the session, so first load can take a few seconds.</div>
+    <div class="table-wrap" id="tableWrap" hidden>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col" class="num">#</th>
+            <th scope="col">Market / contract</th>
+            <th scope="col" class="num">$ volume</th>
+            <th scope="col" class="num">Contracts</th>
+            <th scope="col" class="num hide-sm">Trades</th>
+            <th scope="col" class="num hide-sm">VWAP</th>
+            <th scope="col" class="num hide-md">Last</th>
+            <th scope="col" class="num hide-md">Open interest</th>
+            <th scope="col" class="hide-md">Maturity</th>
+          </tr>
+        </thead>
+        <tbody id="resultsBody"></tbody>
+      </table>
+    </div>
+    <p class="muted small" id="resultsFootnote"></p>
+  </section>
+
+  <!-- Methodology -->
+  <section class="card methodology">
+    <details>
+      <summary><strong>How this works — sources, definitions, schedule</strong></summary>
+      <div class="method-body">
+        <p>A scheduled GitHub Actions job downloads the newest CSVs behind Polymarket Exchange's <a href="https://www.polymarketexchange.com/daily-market-report.html" target="_blank" rel="noopener">Daily Market Report</a> and <a href="https://www.polymarketexchange.com/time-and-sales.html" target="_blank" rel="noopener">Time &amp; Sales</a> pages (each page publishes a manifest listing one CSV per trade date), joins them on contract symbol, and redeploys this page with a fresh <code>data/markets.json</code>.</p>
+        <ul>
+          <li><strong>One row = one contract (symbol)</strong>, e.g. one outcome of an event — the granularity the exchange reports at. Only contracts that traded in the session are listed.</li>
+          <li><strong>$ volume</strong> = sum of <em>Last Price × Last Quantity</em> across every Time &amp; Sales trade. <strong>Contracts</strong> = Daily Market Report total volume (Trade + Block + EFP + EFR + Threshold + Other). Trades, VWAP and Last also come from Time &amp; Sales; description, open interest, maturity and settlement price come from the Daily Market Report.</li>
+          <li><strong>Session:</strong> files with the same date cover 17:00 ET → 17:00 ET (e.g. the <code>20261201</code> files cover Nov 30 17:00 ET to Dec 1 17:00 ET). The exchange posts Time &amp; Sales at ~18:00 ET and the Daily Market Report at ~midnight ET.</li>
+          <li><strong>Schedule:</strong> automatic runs at 05:45 and 17:45 UTC daily (after midnight ET allowing for daylight saving, plus a retry for late/corrected files). GitHub may delay scheduled runs; the <em>Check for new data</em> button reads the exchange manifests live and tells you if a newer date exists, and <em>Run update on GitHub</em> lets you trigger the same job manually.</li>
+          <li><strong>"Below"</strong> is strict (<code>volume &lt; threshold</code>). Rows are ranked highest first, so the top of the list sits just under your threshold.</li>
+        </ul>
+        <p id="sourceFilesLine" class="muted small"></p>
+      </div>
+    </details>
+  </section>
+
+  <footer class="site-footer muted small">
+    <p>Unofficial tool built on public Polymarket Exchange (Polymarket US DCM) reports. Data is end-of-day, not real-time, and may reflect later corrections on the next scheduled run. Not affiliated with Polymarket. Not financial advice.</p>
+  </footer>
+</main>
+
+<script src="assets/app.js"></script>
+</body>
+</html>
