@@ -1,0 +1,95 @@
+name: Update dashboard
+
+on:
+  schedule:
+    # Upstream publishes Time & Sales ~6:30 PM ET and the Daily Market Report
+    # ~11 PM-midnight ET (22:30-04:00 UTC depending on DST). Runs are cheap when
+    # nothing changed: the build script compares upstream ETags and exits early.
+    - cron: "40 22,23 * * *"
+    - cron: "20 1,3,4,5,7,12,17 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild the latest day even if upstream hasn't changed"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "scripts/**"
+      - ".github/workflows/update.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write # keep the schedule from being auto-disabled (see last step)
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      changed: ${{ steps.data.outputs.changed }}
+      latest: ${{ steps.data.outputs.latest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build site and data
+        id: data
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
+          ALWAYS_DEPLOY: ${{ github.event_name == 'push' && '--always-deploy' || '' }}
+        run: |
+          mkdir -p _site
+          cp -R site/. _site/
+          python scripts/build_data.py \
+            --out _site \
+            --prev-url "${{ steps.pages.outputs.base_url }}" \
+            $FORCE $ALWAYS_DEPLOY
+
+      - name: Summary
+        run: |
+          echo "### Latest trade date: ${{ steps.data.outputs.latest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Days rebuilt: ${{ steps.data.outputs.builds }} · deploy: ${{ steps.data.outputs.changed }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pages artifact
+        if: steps.data.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      # GitHub disables scheduled workflows after 60 days without repository
+      # activity. Data is deployed as a Pages artifact (never committed), so
+      # re-enable the workflow on each run to reset that timer.
+      - name: Keep schedule alive
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/update.yml/enable"
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,125 +1,102 @@
-# 🔭 PM Scope — Polymarket US markets under a volume threshold
+# PM Scope
 
-**Live dashboard: https://chrislin9.github.io/pm-scope/**
+A GitHub Pages dashboard of the **top Polymarket US markets under a daily volume threshold**.
+Pick a threshold (e.g. $10K) to see every market whose volume for the trade date is below it,
+ranked from the highest volume down, plus a distribution of where those markets fall.
 
-PM Scope lists the **top Polymarket US markets by last session's trading volume that are still below a threshold you set**. For example, set the threshold to `10k` and you get every market ranked by dollar volume that traded **less than $10,000** in the last session — the biggest qualifying markets sit at the top, just under $10k.
+Data comes from the exchange's public reports, refreshed by a scheduled GitHub Actions job:
 
-Data comes from Polymarket Exchange's two official end-of-day reports — the [Daily Market Report](https://www.polymarketexchange.com/daily-market-report.html) and [Time & Sales](https://www.polymarketexchange.com/time-and-sales.html). A scheduled GitHub Actions job downloads the newest CSVs, joins them, and redeploys this GitHub Pages site. No server, no database, no API keys.
+| Source | What it adds | Published |
+|---|---|---|
+| [Time & Sales](https://www.polymarketexchange.com/time-and-sales.html) | every trade → dollar volume (Σ price × qty), contracts, trade count, VWAP, day range, last price | ~6:30 PM ET |
+| [Daily Market Report](https://www.polymarketexchange.com/daily-market-report.html) | market descriptions, open interest, settlement price | ~11 PM–midnight ET |
 
-## Using the dashboard
+A trade date runs 5 PM–5 PM ET. Both index pages are JavaScript shells over
+`/files/<report>/manifest.json`, so the builder reads those manifests and streams the CSVs
+(~640 MB and ~90 MB per day) without storing them. On every build it checks that DMR contract
+volume equals the Time & Sales total for each market.
 
-| Control | What it does |
-|---|---|
-| **Volume must be below** | Your ceiling. Type `10000`, `10k`, or `1.5m`, use the log slider ($100–$1,000,000), or tap a preset chip. "Below" is strict: `volume < threshold`. |
-| **$ volume / Contracts toggle** | Which volume to threshold and rank by. `$ volume` = Σ(price × quantity) from Time & Sales. `Contracts` = Daily Market Report contract volume. Both columns are always shown. |
-| **Minimum volume** | Floor in the same units, to hide dust (most contracts trade only a few dollars a day). |
-| **Search** | Filters description + symbol (e.g. `bitcoin`, `aec-nba`). |
-| **Show top / Sort by** | Row limit (25–500) and ranking (volume, trades, or open interest). |
-| **Hide combo contracts** | Removes `crossd-*` combination contracts, which often print single round-size trades. |
-| **Download CSV** | Exports all matching markets (up to 10,000) with settlement price and full fields. |
-| **Click a market** | Opens the market detail view (below). |
+## Market drill-down
 
-Rows are **one contract (symbol) each** — one outcome of an event — because that is the granularity the exchange reports at. Only contracts that actually traded in the session are included. Filters are saved in the URL, so views are shareable (e.g. `?thr=10000&metric=dv&limit=100`).
+Click any market in the list to open a panel with:
 
-### Market detail view: legs, full report fields, and the trade tape
+- **The market and all its legs.** Each leg (contract) has every Daily Market Report column:
+  report ID, maturity, strike, open interest, trade/block/EFP/EFR/threshold/other volume,
+  bid/offer/trade ranges and settlement price. Each also shows its Time & Sales dollar volume,
+  trade count, VWAP and low/high. Big markets (whole-game player props run to ~400 legs) get a
+  filter and a "traded only" toggle. Legs CSV export.
+- **The selected leg's trades.** Every field for the leg, a price chart and a volume chart for its
+  active hours, and the trade list (time to the millisecond in ET, price, contracts, notional) with
+  CSV export. Links go to the full upstream CSVs.
 
-Clicking any market in the list opens its detail view (shareable via `?market=<symbol>&leg=<symbol>`):
+The panel URL is shareable (`?leg=<symbol>&gs=<shard>`).
 
-- **All legs of the market** in one table — $ volume, contracts, trades, VWAP, last, settlement, open interest — including legs that did not trade this session (`no trades` badge). Legs are searchable and sorted by $ volume.
-- **Per leg: every Daily Market Report field** exactly as published (Report ID, maturity date/time, strike, all six volume components, bid/offer/trade price ranges, open interest, settlement).
-- **Per leg: its Time & Sales trades** — tape stats (trade count, $/contract volume, VWAP, open/high/low/last, first→last time, largest trade), a price chart, the trade-by-trade table (ET), and a CSV download of the stored tape. Snapshots store the **most recent 200 trades per leg** (98.6% of traded legs are fully covered at that cap in a typical session); busier legs also carry 30-minute bars across the whole session for the chart, and the view links the exchange's full Time & Sales CSV for every print.
+How it's built and its limits:
 
-**How legs are determined:** the exchange reports publish no market/event ID, so legs are inferred from symbol structure: contracts are grouped when their symbols share a prefix after dropping the final leg token past the first date in the symbol. That groups winner outcomes (`tec-mls-winner-2026-11-07-*`), line ladders (`tsc-nba-bos-dal-2026-11-30-*pt5`, with halves/quarters/team-totals as separate groups), strike ladders, and player-prop lines, while moneylines, crypto time-window contracts (`...-0545z`), and `crossd-*` combination contracts remain single-contract groups (a combination's component legs are not listed anywhere in the reports). Each detail view shows its inferred group key so the grouping is auditable.
+- **Market = symbol stem.** The reports have no market ID, so legs are grouped by the symbol up to its
+  date token (`asc-nba-den-det-2026-11-30-pos-3pt5` → market `asc-nba-den-det-2026-11-30`). Symbols
+  without a date fall back to shared prefixes. Combination contracts (`crossd-*`) don't name their
+  component markets, so each stands alone.
+- **Trades.** Each leg keeps its most recent 1,000 trades (`--trades-cap`). Older trades are rolled into
+  5-minute bars, so the charts still cover the whole day. Individual trades are kept for the latest
+  3 trade dates (`--trade-days`). Older days keep the legs and stats. That keeps the site around
+  ~220 MB (Pages allows 1 GB). Each click loads one ~50–250 KB shard.
+- **A quirk in the report.** Its *Offer* and *Trade* price columns are 0 for every traded contract,
+  and its *Low/High Bid* columns equal the day's lowest/highest Time & Sales trade price for
+  ~99.9% of contracts. The panel shows the report's own column names and notes this per market
+  with the actual match count.
 
-## Keeping data fresh: automatic + manual runs
+## Setup (one time)
 
-**Automatic:** [`.github/workflows/update-dashboard.yml`](.github/workflows/update-dashboard.yml) runs at **05:45 and 17:45 UTC daily**. The exchange posts Time & Sales at ~6:00 PM ET and the Daily Market Report at ~midnight ET, so the 05:45 UTC run (12:45 AM EST / 1:45 AM EDT) picks up each new trade date; the second run retries late postings and corrected files. GitHub can delay scheduled runs, and files are occasionally revised — hence the manual path:
+1. Push this repository to GitHub.
+2. **Settings → Pages → Build and deployment → Source: GitHub Actions.**
+3. **Actions → Update dashboard → Run workflow.** The first run backfills the last 7 trade dates
+   (a few minutes). The site will be at `https://<user>.github.io/<repo>/`.
 
-**Manual (the button on the site):**
+After that, the schedule takes over.
 
-1. On the dashboard, click **↻ Check for new data**. Your browser reads the exchange's report manifests live and the status pill switches to **“Newer data available”** when the page is behind.
-2. Click **▶ Run update on GitHub** — it opens this repo's workflow page.
-3. Click **Run workflow → Run workflow** (optionally enter a specific `business_date`). You must be signed in to GitHub with **write access** to this repo — a static Pages site cannot start Actions runs by itself without exposing a token, so the button deep-links you to the one-click runner instead.
-4. Wait for the run (a few minutes: the Time & Sales CSV alone is hundreds of MB), then reload the dashboard.
+## How updates work
 
-The same workflow also runs whenever `index.html`, `assets/`, or `scripts/` change on `main`, so code deploys always ship with fresh data. If a run fails (e.g. the exchange hasn't posted yet), the previously deployed snapshot stays live and its trade date remains visible at the top of the page.
+- `.github/workflows/update.yml` runs several times a day around the upstream publish times
+  (plus on pushes to `site/`, `scripts/`, or the workflow).
+- `scripts/build_data.py` compares upstream ETags with what the live site was built from.
+  If nothing changed, it exits in seconds and nothing is deployed. Otherwise it rebuilds only the
+  changed days and carries the rest over from the live site, so **no data is ever committed to git**.
+- If a day's Time & Sales is out but its Daily Market Report isn't yet, the day is built with
+  descriptions from the previous report and flagged. It's rebuilt automatically when the report lands.
+- Each scheduled run re-enables the workflow through the API so GitHub's 60-day inactivity rule
+  doesn't switch the schedule off.
 
-## How it works
+### Manual run button
 
-```text
-polymarketexchange.com
-  ├─ /files/daily-market-report/manifest.json ──► YYYYMMDD-daily-market-report.csv
-  └─ /files/time-and-sales/manifest.json      ──► YYYYMMDD-time-and-sales.csv
-                          │
-        scripts/build_data.py  (Python 3 stdlib only, streams both CSVs)
-          • picks latest Daily Market Report date (or --date)
-          • joins the same-date Time & Sales file on Symbol
-          • $ volume / trades / VWAP / last  ← Time & Sales
-          • contract volume / OI / description / maturity ← Daily Market Report
-          • groups symbols into markets (legs) by shared symbol prefix
-                          │
-                   data/markets.json  (columnar, gzip-friendly, sorted by $ volume)
-                   data/details/NN.json × 64 shards — per market group: every
-                     leg's remaining Daily Market Report fields + its trade tape
-                     (recent 200 trades, 30-min bars when truncated). Shards
-                     load lazily, only when a market is clicked.
-                          │
-        GitHub Actions ──► _site/ (index.html + assets/ + data/) ──► GitHub Pages
-```
+The dashboard checks the upstream manifests from your browser (they allow CORS). When newer data
+is out than what's deployed, it shows a banner. **Run update** (top right, or in the banner) offers two options:
 
-- The two files with the same date cover the same session (**17:00 ET → 17:00 ET**; e.g. `20261201` = Nov 30 17:00 ET to Dec 1 17:00 ET). If Time & Sales for that date is missing, the build falls back to the latest available file and flags `dateMismatchFallback` in the data and UI.
-- **Contract volume** = Trade + Block + Exchange-for-Physical + Exchange-for-Risk + Threshold + Other volume columns from the Daily Market Report.
-- A typical session currently has ~280k traded contracts, ~7M trades, and ~$119M total dollar volume; only ~1,300 markets exceed $10k, which is exactly why the “just below the threshold” view is useful. The full traded set ships in `markets.json` (compact columnar encoding; GitHub Pages gzips it) and is filtered entirely in your browser. Detail shards add every Daily Market Report leg (including untraded ones) and ~2.0M stored trades; each shard is ~2 MB raw and is fetched only on click.
-- Data is deployed as a Pages **artifact**, not committed back to git — so the repo stays small and history stays clean.
+1. **Open the workflow on GitHub** and click *Run workflow* (needs write access to the repo).
+2. **Run it from the page**: paste a
+   [fine-grained token](https://github.com/settings/personal-access-tokens/new) scoped to this
+   repository with **Actions: Read and write**. It's kept only in your browser's localStorage. The page
+   then dispatches the workflow, follows the run, and reloads when the new data is live.
+   (A static site can't hold a secret, so the token never goes into the site.)
 
-## Run locally
+Tick *Rebuild even if the upstream reports haven't changed* to force a rebuild of the latest day.
+
+## Dashboard notes
+
+- **Threshold** is strict ("under $10,000"), applied to dollar volume or contracts (toggle).
+  Threshold, measure, filters, and date are kept in the URL, so links are shareable.
+- **Combination contracts** (`crossd-*`, multi-leg parlays with opaque IDs) are about 90% of all traded
+  symbols, so they're hidden by default. Turning on *Include combos* adds those with at least $1,000
+  of dollar volume. Smaller ones appear only in the day totals.
+- Prices are per $1 contract and shown in cents. *Download CSV* exports the current list.
+
+## Local development
 
 ```bash
-git clone https://github.com/chrislin9/pm-scope.git
-cd pm-scope
-
-# Build real data (downloads ~100 MB Daily Market Report + ~650 MB Time & Sales)
-python3 scripts/build_data.py --out data
-
-# Or: a specific trade date / Daily Market Report only (faster, no $ volume)
-python3 scripts/build_data.py --out data --date 2026-12-01
-python3 scripts/build_data.py --out data --skip-ts
-
-# Serve (fetch() needs http, not file://)
-python3 -m http.server 8000
-# open http://localhost:8000
+python3 scripts/build_data.py --out _site --keep-days 1   # stdlib only, ~45 s per day
+cp -R site/. _site/
+python3 -m http.server -d _site 8000                      # http://localhost:8000
 ```
 
-## Tests
-
-```bash
-python3 -m unittest discover -s tests -v   # CSV parsers, join, date picking
-node tests/app.test.js                     # threshold parsing + filter logic
-```
-
-Both also run inside the GitHub Actions workflow before every deploy; a failing test blocks publication and the last good snapshot stays live.
-
-## Project layout
-
-```text
-index.html                              dashboard page
-assets/app.js                           filtering, rendering, freshness check
-assets/styles.css                       styling (no frameworks/CDNs)
-scripts/build_data.py                   manifest → CSV → markets.json pipeline
-tests/test_build_data.py, tests/app.test.js
-.github/workflows/update-dashboard.yml  cron + manual dispatch + Pages deploy
-data/markets.json                       generated locally only (git-ignored; in CI it is a deploy artifact)
-```
-
-## One-time GitHub setup (already done for this repo)
-
-The workflow enables Pages with `actions/configure-pages` (`enablement: true`). If you fork this: push to `main`, then run **Actions → Update dashboard data → Run workflow** once. If your org blocks auto-enablement, set **Settings → Pages → Build and deployment → Source: GitHub Actions** manually. Also update the repo URL in `index.html` and the live link above (the dashboard derives its workflow links from the `*.github.io` hostname automatically).
-
-## Limitations
-
-- End-of-day data only (one snapshot = the latest completed session). There is no intraday feed on the exchange site to poll.
-- The list is contract-level; the detail view groups contracts into markets by inferred symbol prefix (no official market ID exists in the reports), so an occasional grouping may split or merge differently from Polymarket's own UI. The inferred group key is always shown.
-- Stored trade tapes are capped at the most recent 200 trades per leg (full-session stats and 30-minute bars are computed from the complete tape, and the detail view links the exchange CSV for every print).
-- Polymarket US (the CFTC-regulated DCM at polymarketexchange.com) only — this is not polymarket.com (international) data.
-
-Unofficial tool. Not affiliated with Polymarket. Not financial advice.
+Useful flags: `--prev-url <live site>` (carry over built days), `--force`, `--keep-days N`,
+`--trade-days N`, `--trades-cap N`, `--combo-min-usd X`, and `--base file:///path/to/mirror` for offline testing.
