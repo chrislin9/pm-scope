@@ -69,7 +69,7 @@ function latestManifestDate(files) {
   return best;
 }
 
-/* markets: array of {s,d,m,oi,cv,dv,n,vw,lp,sp} rows decoded from columnar JSON. */
+/* markets: array of {s,d,m,oi,cv,dv,n,vw,lp,sp,gi} rows decoded from columnar JSON. */
 function decodeColumnar(cols) {
   const count = (cols.s || []).length;
   const rows = new Array(count);
@@ -77,9 +77,104 @@ function decodeColumnar(cols) {
     rows[i] = {
       s: cols.s[i], d: cols.d[i], m: cols.m[i], oi: cols.oi[i], cv: cols.cv[i],
       dv: cols.dv[i], n: cols.n[i], vw: cols.vw[i], lp: cols.lp[i], sp: cols.sp[i],
+      gi: cols.gi ? cols.gi[i] : null,
     };
   }
   return rows;
+}
+
+/* Detail shards: index = fnv1a32(groupKey) % shards. Mirrors scripts/build_data.py. */
+function fnv1a32(text) {
+  let h = 0x811c9dc5;
+  for (const b of new TextEncoder().encode(String(text))) {
+    h ^= b;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+function shardIndex(groupKey, shards) {
+  return fnv1a32(groupKey) % shards;
+}
+function legLabel(symbol, groupKey) {
+  if (groupKey && symbol.startsWith(groupKey + "-")) return symbol.slice(groupKey.length + 1);
+  return symbol;
+}
+function fmtTrim(v, maxDp = 6) {
+  if (v === null || v === undefined || v === "" || Number.isNaN(Number(v))) return "—";
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: maxDp }).format(Number(v));
+}
+const ET_FMT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York", month: "short", day: "numeric",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+function fmtTimeET(ms) {
+  if (ms === null || ms === undefined) return "—";
+  return ET_FMT.format(new Date(ms)) + " ET";
+}
+
+/* Merge a markets.json row (traded legs) or shard "base" (zero-volume legs)
+   with the leg's detail-shard record into one normalized leg object. */
+function mergeLeg(symbol, detailLeg, row) {
+  const base = (detailLeg && detailLeg.base) || {};
+  const tape = (detailLeg && detailLeg.tape) || null;
+  return {
+    s: symbol,
+    traded: !!row,
+    d: row ? row.d : (base.d ?? ""),
+    m: row ? row.m : (base.m ?? ""),
+    oi: row ? row.oi : (base.oi ?? null),
+    cv: row ? row.cv : (base.cv ?? null),
+    sp: row ? row.sp : (base.sp ?? null),
+    dv: row ? row.dv : (tape ? tape.dv : null),
+    n: row ? row.n : (tape ? tape.n : 0),
+    vw: row ? row.vw : null,
+    lp: row ? row.lp : null,
+    rid: detailLeg ? detailLeg.rid : "",
+    mt: detailLeg ? detailLeg.mt : "",
+    k: detailLeg ? detailLeg.k : "",
+    vol: detailLeg ? detailLeg.vol : null,
+    bid: detailLeg ? detailLeg.bid : null,
+    off: detailLeg ? detailLeg.off : null,
+    trp: detailLeg ? detailLeg.trp : null,
+    tape,
+  };
+}
+
+/* The 21 Daily Market Report columns, in file order, for one leg. */
+function dmrFieldRows(leg, businessDate) {
+  const v = leg.vol || [null, null, null, null, null, null];
+  const pair = (a, i) => (a ? a[i] : null);
+  return [
+    ["Report ID", leg.rid || "—", "text"],
+    ["Business Date", businessDate || "—", "text"],
+    ["Symbol", leg.s, "text"],
+    ["Maturity Date", leg.m || "—", "text"],
+    ["Maturity Time", leg.mt || "—", "text"],
+    ["Strike Price", leg.k === "" || leg.k === null || leg.k === undefined ? "—" : leg.k, "text"],
+    ["Description", leg.d || "—", "text"],
+    ["Open Interest", leg.oi, "num"],
+    ["Trade Volume", v[0], "num"],
+    ["Block Volume", v[1], "num"],
+    ["Exchange for Physical Volume", v[2], "num"],
+    ["Exchange for Risk Volume", v[3], "num"],
+    ["Threshold Volume", v[4], "num"],
+    ["Other Volume", v[5], "num"],
+    ["Low Bid Price", pair(leg.bid, 0), "price"],
+    ["High Bid Price", pair(leg.bid, 1), "price"],
+    ["Low Offer Price", pair(leg.off, 0), "price"],
+    ["High Offer Price", pair(leg.off, 1), "price"],
+    ["Low Trade Price", pair(leg.trp, 0), "price"],
+    ["High Trade Price", pair(leg.trp, 1), "price"],
+    ["Settlement Price", leg.sp, "price"],
+  ];
+}
+
+function decodeTape(tape) {
+  if (!tape || !Array.isArray(tape.dt)) return [];
+  return tape.dt.map((dt, i) => {
+    const p = tape.p[i], q = tape.q[i];
+    return { ms: tape.t0 + dt, p, q, dv: p * q };
+  });
 }
 
 function marketVolume(row, metric) {
@@ -110,7 +205,10 @@ function filterMarkets(rows, opts) {
 
 /* Node export for tests; harmless in the browser. */
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parseThreshold, decodeColumnar, filterMarkets, latestManifestDate, fmtMoney };
+  module.exports = {
+    parseThreshold, decodeColumnar, filterMarkets, latestManifestDate, fmtMoney,
+    fnv1a32, shardIndex, legLabel, mergeLeg, dmrFieldRows, decodeTape, fmtTimeET,
+  };
 }
 
 /* ---------- browser app ---------- */
@@ -118,8 +216,13 @@ if (typeof module !== "undefined" && module.exports) {
 const state = {
   payload: null,
   rows: [],
+  rowsBySymbol: new Map(),
   metric: "dv",
   filtered: [],
+  shardCache: new Map(),
+  detailRef: null,      // {market, leg} while the detail dialog is open
+  pendingDetail: null,  // from ?market= on first load
+  detail: null,         // {groupKey, legs, selected, fromSymbol, showAllLegs, legQuery, tapeShow}
 };
 
 const $ = (id) => document.getElementById(id);
@@ -154,6 +257,10 @@ function syncUrl(opts) {
   p.set("limit", String(opts.limit));
   if (opts.sort !== "volume") p.set("sort", opts.sort);
   if (opts.hideCombos) p.set("combos", "0");
+  if (state.detailRef) {
+    p.set("market", state.detailRef.market);
+    if (state.detailRef.leg && state.detailRef.leg !== state.detailRef.market) p.set("leg", state.detailRef.leg);
+  }
   history.replaceState(null, "", `${window.location.pathname}?${p.toString()}`);
 }
 
@@ -168,6 +275,7 @@ function applyUrlParams() {
   if (p.get("sort")) $("sortSelect").value = p.get("sort");
   if (p.get("combos") === "0") $("hideCombos").checked = true;
   if (p.get("metric") === "cv" || p.get("metric") === "dv") setMetric(p.get("metric"), false);
+  if (p.get("market")) state.pendingDetail = { market: p.get("market"), leg: p.get("leg") || null };
 }
 
 function setMetric(metric, render = true) {
@@ -250,9 +358,11 @@ function renderResults() {
     const v = marketVolume(row, opts.metric) || 0;
     const pct = Math.max(1, Math.min(100, (100 * v) / opts.threshold));
     const desc = row.d || "(no description in Daily Market Report)";
+    const legCount = row.gi !== null && state.payload.groupSizes ? state.payload.groupSizes[row.gi] : 1;
+    const legsHint = legCount > 1 ? `${NF0.format(legCount)} legs — view legs &amp; trades` : "view details &amp; trades";
     parts.push(`<tr>
       <td class="num rank">${i + 1}</td>
-      <td><span class="market-desc">${escapeHtml(desc)}</span><span class="market-sym">${escapeHtml(row.s)}</span></td>
+      <td><button type="button" class="market-open" data-symbol="${escapeHtml(row.s)}" title="Open market details: every leg's Daily Market Report fields and Time & Sales trades">${escapeHtml(desc)}</button><span class="market-sym">${escapeHtml(row.s)} · <span class="legs-hint">${legsHint}</span></span></td>
       <td class="num">${fmtMoney(row.dv)}<div class="vol-bar" title="${pct.toFixed(1)}% of your ${escapeHtml(thresholdText(opts.threshold))} threshold (${escapeHtml(metricLabel())})"><span style="width:${pct.toFixed(1)}%"></span></div></td>
       <td class="num">${fmtNum(row.cv)}</td>
       <td class="num hide-sm">${fmtNum(row.n)}</td>
@@ -265,7 +375,7 @@ function renderResults() {
   body.innerHTML = parts.join("");
   $("resultsFootnote").textContent =
     `Ranked by ${opts.sort === "volume" ? metricLabel() : opts.sort}, highest first — so row 1 is the largest market still below ${thresholdText(opts.threshold)} on ${state.payload.businessDate}. ` +
-    `Bar = ${metricLabel()} as a share of your threshold. Settlement price and full fields are in the CSV export (all matches, max 10,000 rows).`;
+    `Bar = ${metricLabel()} as a share of your threshold. Click any market to see every leg with its full Daily Market Report fields and Time & Sales trades. Settlement price and full fields are also in the CSV export (all matches, max 10,000 rows).`;
 }
 
 function exportCsv() {
@@ -281,6 +391,272 @@ function exportCsv() {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = `pm-scope-${state.payload.businessDate}-below-${Math.round(opts.threshold)}-${opts.metric}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+/* ---------- market detail dialog (legs + full DMR fields + tape) ---------- */
+
+function shardUrl(idx) {
+  const pattern = state.payload?.details?.pattern || "data/details/{shard:02d}.json";
+  return pattern.replace("{shard:02d}", String(idx).padStart(2, "0"));
+}
+
+function loadShard(idx) {
+  if (!state.shardCache.has(idx)) {
+    state.shardCache.set(idx, (async () => {
+      const resp = await fetch(shardUrl(idx), { cache: "no-store" });
+      if (!resp.ok) throw new Error(`detail shard ${idx} failed (HTTP ${resp.status})`);
+      return resp.json();
+    })());
+  }
+  return state.shardCache.get(idx);
+}
+
+function setDetailRef(market, leg) {
+  state.detailRef = market ? { market, leg } : null;
+  if (state.payload) syncUrl(currentOptions());
+}
+
+async function openDetail(ref, legSymbol) {
+  const p = state.payload;
+  if (!p) return;
+  const row = state.rowsBySymbol.get(ref) || null;
+  let groupKey = null;
+  if (row && row.gi !== null && p.groups) groupKey = p.groups[row.gi];
+  if (!groupKey && p.groups && p.groups.includes(ref)) groupKey = ref;
+  const dialog = $("detailDialog");
+  $("detailTitle").textContent = "Market details";
+  $("detailMeta").textContent = "Loading legs…";
+  $("detailBody").innerHTML = `<p class="muted">Loading every leg's Daily Market Report fields and Time &amp; Sales trades…</p>`;
+  if (!dialog.open) dialog.showModal();
+  setDetailRef(ref, legSymbol || ref);
+
+  if (!p.details || !groupKey) {
+    $("detailMeta").textContent = ref;
+    $("detailBody").innerHTML = `<div class="message message-error">This data snapshot has no leg/trade details${p.details ? "" : " (it predates the detail shards)"}. Run the update workflow to regenerate it, then try again.</div>` +
+      (row ? `<p class="small muted">From the list: ${escapeHtml(row.d || "")} — $ volume ${fmtMoney(row.dv)}, contracts ${fmtNum(row.cv)}, trades ${fmtNum(row.n)}, settlement ${fmtPrice(row.sp)}.</p>` : "");
+    return;
+  }
+  try {
+    const shard = await loadShard(shardIndex(groupKey, p.details.shards));
+    const group = shard.groups?.[groupKey];
+    if (!group) throw new Error(`group ${groupKey} not found in its detail shard`);
+    const legs = Object.entries(group.legs).map(([sym, leg]) => mergeLeg(sym, leg, state.rowsBySymbol.get(sym) || null));
+    legs.sort((a, b) => (b.dv ?? -1) - (a.dv ?? -1) || (b.cv ?? 0) - (a.cv ?? 0) || a.s.localeCompare(b.s));
+    const wanted = legSymbol && legs.some((l) => l.s === legSymbol) ? legSymbol
+      : legs.some((l) => l.s === ref) ? ref : legs[0]?.s;
+    state.detail = { groupKey, legs, selected: wanted, fromSymbol: ref, showAllLegs: false, legQuery: "", tapeShow: 50 };
+    setDetailRef(ref, wanted);
+    renderDetail();
+  } catch (err) {
+    $("detailMeta").textContent = ref;
+    $("detailBody").innerHTML = `<div class="message message-error"><strong>Could not load details:</strong> ${escapeHtml(err.message)}. Check your connection, or run the update workflow if this snapshot is incomplete.</div>`;
+  }
+}
+
+function closeDetail() {
+  const dialog = $("detailDialog");
+  if (dialog.open) dialog.close();
+}
+
+function selectedLeg() {
+  return state.detail?.legs.find((l) => l.s === state.detail.selected) || null;
+}
+
+function renderDetail() {
+  const d = state.detail;
+  if (!d) return;
+  const p = state.payload;
+  const legs = d.legs;
+  const totDv = legs.reduce((s, l) => s + (l.dv || 0), 0);
+  const totCv = legs.reduce((s, l) => s + (l.cv || 0), 0);
+  const totN = legs.reduce((s, l) => s + (l.n || 0), 0);
+  const tradedLegs = legs.filter((l) => l.traded).length;
+  const titleLeg = legs.find((l) => l.s === d.fromSymbol) || legs[0];
+  $("detailTitle").textContent = legs.length > 1 ? `Market legs (${legs.length})` : "Contract details";
+  $("detailMeta").innerHTML =
+    `${escapeHtml(titleLeg?.d || d.groupKey)}<br><span class="market-sym">group ${escapeHtml(d.groupKey)} · trade date ${escapeHtml(p.businessDate)}</span>`;
+
+  const q = d.legQuery.trim().toLowerCase();
+  const visible = legs.filter((l) => !q || l.s.toLowerCase().includes(q) || (l.d || "").toLowerCase().includes(q));
+  const shownLegs = d.showAllLegs ? visible : visible.slice(0, 100);
+  const legRows = shownLegs.map((l) => {
+    const sel = l.s === d.selected ? " leg-selected" : "";
+    const from = l.s === d.fromSymbol ? ' <span class="badge">from list</span>' : "";
+    const untraded = l.traded ? "" : ' <span class="badge badge-muted">no trades</span>';
+    return `<tr class="leg-row${sel}">
+      <td><button type="button" class="leg-open" data-leg="${escapeHtml(l.s)}">${escapeHtml(legLabel(l.s, d.groupKey))}</button>${from}${untraded}<span class="market-sym">${escapeHtml(l.d || "")}</span></td>
+      <td class="num">${fmtMoney(l.dv)}</td><td class="num">${fmtNum(l.cv)}</td>
+      <td class="num hide-sm">${fmtNum(l.n)}</td><td class="num hide-sm">${fmtPrice(l.vw)}</td>
+      <td class="num hide-md">${fmtPrice(l.lp)}</td><td class="num hide-md">${fmtPrice(l.sp)}</td>
+      <td class="num hide-md">${fmtNum(l.oi)}</td></tr>`;
+  }).join("");
+
+  $("detailBody").innerHTML = `
+    <div class="detail-totals">
+      <span class="chip-static">${legs.length} legs (${tradedLegs} traded)</span>
+      <span class="chip-static">Group $ volume ${fmtMoney(totDv)}</span>
+      <span class="chip-static">Group contracts ${fmtNum(totCv)}</span>
+      <span class="chip-static">Group trades ${fmtNum(totN)}</span>
+    </div>
+    <p class="muted small">Legs are grouped by shared symbol prefix — the exchange reports publish no market ID, so this grouping is inferred (group key above). Every Daily Market Report leg is listed, including legs with no trades this session. Click a leg to see its full Daily Market Report fields and its Time &amp; Sales trades below. ${d.groupKey.startsWith("crossd-") ? "This is a combination contract: the reports do not list its component legs, so it is shown as a single contract." : ""}</p>
+    <div class="leg-tools">
+      <input id="legFilter" type="search" placeholder="Filter legs by symbol or description…" value="${escapeHtml(d.legQuery)}" aria-label="Filter legs">
+      <span class="muted small">Showing ${NF0.format(shownLegs.length)} of ${NF0.format(visible.length)} legs</span>
+      ${!d.showAllLegs && visible.length > shownLegs.length ? `<button type="button" class="btn btn-secondary btn-small" id="showAllLegsBtn">Show all ${NF0.format(visible.length)}</button>` : ""}
+    </div>
+    <div class="table-wrap legs-wrap"><table>
+      <thead><tr><th scope="col">Leg</th><th scope="col" class="num">$ volume</th><th scope="col" class="num">Contracts</th><th scope="col" class="num hide-sm">Trades</th><th scope="col" class="num hide-sm">VWAP</th><th scope="col" class="num hide-md">Last</th><th scope="col" class="num hide-md">Settle</th><th scope="col" class="num hide-md">OI</th></tr></thead>
+      <tbody>${legRows || `<tr><td colspan="8" class="muted">No legs match the filter.</td></tr>`}</tbody>
+    </table></div>
+    <div id="legDetail"></div>`;
+
+  $("legFilter").addEventListener("input", debounce(() => { d.legQuery = $("legFilter").value; d.showAllLegs = false; d.refocusFilter = true; renderDetail(); }, 200));
+  const allBtn = $("showAllLegsBtn");
+  if (allBtn) allBtn.addEventListener("click", () => { d.showAllLegs = true; renderDetail(); });
+  $("detailBody").querySelectorAll("[data-leg]").forEach((btn) => {
+    btn.addEventListener("click", () => selectLeg(btn.dataset.leg));
+  });
+  renderLegDetail();
+  if (d.refocusFilter) {
+    d.refocusFilter = false;
+    const f = $("legFilter");
+    f.focus();
+    f.setSelectionRange(f.value.length, f.value.length);
+  }
+}
+
+function selectLeg(symbol) {
+  const d = state.detail;
+  if (!d) return;
+  d.selected = symbol;
+  d.tapeShow = 50;
+  setDetailRef(d.fromSymbol, symbol);
+  $("detailBody").querySelectorAll(".leg-row").forEach((tr) => {
+    const btn = tr.querySelector("[data-leg]");
+    tr.classList.toggle("leg-selected", btn && btn.dataset.leg === symbol);
+  });
+  renderLegDetail();
+  $("legDetail").scrollIntoView({ block: "nearest" });
+}
+
+function fmtField(kind, v) {
+  if (kind === "text") return escapeHtml(v ?? "—");
+  if (kind === "price") return fmtTrim(v, 6);
+  return fmtTrim(v, 6);
+}
+
+function renderLegDetail() {
+  const leg = selectedLeg();
+  const host = $("legDetail");
+  if (!leg || !host) return;
+  const p = state.payload;
+  const tape = leg.tape;
+  const trades = decodeTape(tape);
+  const truncated = !!tape && tape.n > trades.length;
+  const vwap = leg.vw ?? (tape && tape.qv ? tape.dv / tape.qv : null);
+  const openPx = truncated && tape.bars?.b?.length ? tape.bars.b[0][1] : trades.length ? trades[0].p : null;
+
+  const fields = dmrFieldRows(leg, p.businessDate)
+    .map(([label, v, kind]) => `<tr><th scope="row">${escapeHtml(label)}</th><td>${fmtField(kind, v)}</td></tr>`).join("");
+
+  const tapeStats = tape ? `
+    <div class="detail-totals">
+      <span class="chip-static">Trades ${fmtNum(tape.n)}</span>
+      <span class="chip-static">$ volume ${fmtMoney(tape.dv)}</span>
+      <span class="chip-static">Contracts (T&amp;S) ${fmtNum(tape.qv)}</span>
+      <span class="chip-static">VWAP ${fmtPrice(vwap)}</span>
+      <span class="chip-static">Open ${fmtPrice(openPx)} · High ${fmtPrice(tape.hi)} · Low ${fmtPrice(tape.lo)} · Last ${fmtPrice(leg.lp ?? trades[trades.length - 1]?.p)}</span>
+      <span class="chip-static">First ${escapeHtml(fmtTimeET(tape.f))} → Last ${escapeHtml(fmtTimeET(tape.l))}</span>
+      <span class="chip-static">Largest trade ${fmtMoney(tape.big[1] * tape.big[2])} (${fmtNum(tape.big[2])} @ ${fmtPrice(tape.big[1])}, ${escapeHtml(fmtTimeET(tape.big[0]))})</span>
+    </div>` : "";
+
+  const recent = [...trades].reverse();
+  const tapeRows = recent.slice(0, state.detail.tapeShow).map((t) =>
+    `<tr><td>${escapeHtml(fmtTimeET(t.ms))}</td><td class="num">${fmtTrim(t.p, 6)}</td><td class="num">${fmtTrim(t.q, 6)}</td><td class="num">${fmtMoney(t.dv)}</td></tr>`).join("");
+  const tsUrl = p.sources?.timeAndSales?.url || p.sources?.timeAndSales?.page || "https://www.polymarketexchange.com/time-and-sales.html";
+  const dmrUrl = p.sources?.dailyMarketReport?.url || p.sources?.dailyMarketReport?.page || "https://www.polymarketexchange.com/daily-market-report.html";
+
+  host.innerHTML = `
+    <h3 class="leg-title">${escapeHtml(leg.d || leg.s)} <span class="market-sym">${escapeHtml(leg.s)}</span></h3>
+    <div class="leg-grid">
+      <section aria-label="Daily Market Report fields">
+        <h4>Daily Market Report — all fields</h4>
+        <div class="table-wrap fields-wrap"><table class="fields-table"><tbody>${fields}</tbody></table></div>
+        <p class="muted small">Source: <a href="${escapeHtml(dmrUrl)}" target="_blank" rel="noopener">Daily Market Report CSV for ${escapeHtml(p.businessDate)} ↗</a>. Prices of 0 mean “none reported” in the source file.</p>
+      </section>
+      <section aria-label="Time and Sales trades">
+        <h4>Time &amp; Sales — trades this session</h4>
+        ${tape ? `${tapeStats}
+        <canvas id="tapeChart" class="tape-chart" height="120" aria-label="Price chart for this leg"></canvas>
+        <p class="muted small">${truncated
+          ? `Chart: 30-minute closes across all ${fmtNum(tape.n)} trades. Table: the most recent ${NF0.format(trades.length)} stored trades (snapshot cap ${NF0.format(p.details?.tapeCap ?? trades.length)} per leg). For every print, download the <a href="${escapeHtml(tsUrl)}" target="_blank" rel="noopener">full Time &amp; Sales CSV ↗</a> and filter symbol <code>${escapeHtml(leg.s)}</code>.`
+          : `Chart and table cover all ${fmtNum(tape.n)} trades. Source: <a href="${escapeHtml(tsUrl)}" target="_blank" rel="noopener">Time &amp; Sales CSV ↗</a>.`}</p>
+        <div class="table-wrap tape-wrap"><table>
+          <thead><tr><th scope="col">Time</th><th scope="col" class="num">Price</th><th scope="col" class="num">Quantity</th><th scope="col" class="num">$ value</th></tr></thead>
+          <tbody>${tapeRows || `<tr><td colspan="4" class="muted">No stored trades.</td></tr>`}</tbody>
+        </table></div>
+        <div class="leg-tools">
+          <span class="muted small">Showing ${NF0.format(Math.min(state.detail.tapeShow, recent.length))} of ${NF0.format(recent.length)} stored trades, newest first</span>
+          ${recent.length > state.detail.tapeShow ? `<button type="button" class="btn btn-secondary btn-small" id="tapeMoreBtn">Show more</button>` : ""}
+          <button type="button" class="btn btn-secondary btn-small" id="tapeCsvBtn">Download stored trades CSV</button>
+        </div>`
+        : `<div class="message">No Time &amp; Sales trades for this leg in this snapshot${leg.traded ? " (its Daily Market Report volume may be block/off-exchange, or this snapshot was built without Time &amp; Sales)." : " — it did not trade this session."}</div>`}
+      </section>
+    </div>`;
+
+  if (tape) {
+    drawTapeChart(leg, trades, truncated);
+    const more = $("tapeMoreBtn");
+    if (more) more.addEventListener("click", () => { state.detail.tapeShow += 100; renderLegDetail(); });
+    $("tapeCsvBtn").addEventListener("click", () => exportLegTrades(leg, trades));
+  }
+}
+
+function drawTapeChart(leg, trades, truncated) {
+  const canvas = $("tapeChart");
+  if (!canvas) return;
+  let points;
+  if (truncated && leg.tape.bars?.b?.length) {
+    points = leg.tape.bars.b.map((b) => ({ x: leg.tape.bars.t0 + b[0] * 60000, y: b[4] }));
+  } else {
+    points = trades.map((t) => ({ x: t.ms, y: t.p }));
+  }
+  const w = canvas.clientWidth || 640;
+  const h = 120, dpr = window.devicePixelRatio || 1;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  canvas.style.height = h + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+  if (points.length < 2) {
+    ctx.fillStyle = "#5b6b82"; ctx.font = "13px sans-serif";
+    ctx.fillText(points.length === 1 ? `Single trade at ${fmtPrice(points[0].y)}` : "Not enough trades to chart", 8, 24);
+    return;
+  }
+  const xs = points.map((pt) => pt.x), ys = points.map((pt) => pt.y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (y0 === y1) { y0 -= 0.01; y1 += 0.01; }
+  const pad = (y1 - y0) * 0.08; y0 -= pad; y1 += pad;
+  const X = (v) => 6 + ((v - x0) / Math.max(1, x1 - x0)) * (w - 12);
+  const Y = (v) => h - 8 - ((v - y0) / (y1 - y0)) * (h - 16);
+  ctx.beginPath();
+  points.forEach((pt, i) => { if (i === 0) ctx.moveTo(X(pt.x), Y(pt.y)); else ctx.lineTo(X(pt.x), Y(pt.y)); });
+  ctx.strokeStyle = "#1652f0"; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = "#5b6b82"; ctx.font = "11px sans-serif";
+  ctx.fillText(fmtPrice(Math.max(...ys)), 6, 12);
+  ctx.fillText(fmtPrice(Math.min(...ys)), 6, h - 2);
+}
+
+function exportLegTrades(leg, trades) {
+  const head = "transaction_time_et,epoch_ms,symbol,price,quantity,dollar_value\n";
+  const lines = trades.map((t) => [fmtTimeET(t.ms), t.ms, leg.s, t.p, t.q, (t.p * t.q).toFixed(2)].join(","));
+  const blob = new Blob([head + lines.join("\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `pm-scope-${state.payload.businessDate}-${leg.s}-trades.csv`;
   a.click();
   URL.revokeObjectURL(a.href);
 }
@@ -356,12 +732,18 @@ async function loadData() {
   }
   state.payload = payload;
   state.rows = decodeColumnar(payload.markets);
+  state.rowsBySymbol = new Map(state.rows.map((r) => [r.s, r]));
   $("dataDateText").textContent = `Trade date: ${payload.businessDate}`;
   if (payload.sources?.timeAndSales?.skipped && payload.stats?.marketsInFile) {
     // DMR-only snapshot: default to contracts so the threshold still works.
     setMetric("cv", false);
   }
   renderResults();
+  if (state.pendingDetail) {
+    const { market, leg } = state.pendingDetail;
+    state.pendingDetail = null;
+    openDetail(market, leg);
+  }
   setFreshness("loading", `Showing ${payload.businessDate}`,
     "Checking the exchange for a newer trade date… (or use Check for new data any time).");
   checkFreshness();
@@ -415,6 +797,19 @@ function init() {
   $("hideCombos").addEventListener("change", renderResults);
   $("exportBtn").addEventListener("click", exportCsv);
   $("checkFreshBtn").addEventListener("click", checkFreshness);
+
+  $("resultsBody").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-symbol]");
+    if (btn) openDetail(btn.dataset.symbol);
+  });
+  $("detailClose").addEventListener("click", closeDetail);
+  $("detailDialog").addEventListener("close", () => {
+    state.detail = null;
+    setDetailRef(null);
+  });
+  $("detailDialog").addEventListener("click", (ev) => {
+    if (ev.target === $("detailDialog")) closeDetail();  // backdrop click
+  });
 
   loadData().catch(showLoadError);
 }

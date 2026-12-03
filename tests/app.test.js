@@ -52,4 +52,47 @@ assert.deepStrictEqual(app.filterMarkets(rows, {...base, sort:"trades"}).map(r=>
 assert.strictEqual(app.latestManifestDate([{filename:"20251101-x.csv"},{filename:"20261201-x.csv"},{filename:"junk"}]), "2026-12-01");
 assert.strictEqual(app.latestManifestDate([]), null);
 
+// FNV-1a shard parity with scripts/build_data.py (same vectors asserted there)
+assert.strictEqual(app.fnv1a32(""), 0x811c9dc5);
+assert.strictEqual(app.fnv1a32("a"), 0xe40c292c);
+assert.strictEqual(app.shardIndex("tsc-nba-bos-dal-2026-11-30", 64), 60);
+assert.strictEqual(app.shardIndex("tec-mls-winner-2026-11-07", 64), 32);
+
+// leg labels
+assert.strictEqual(app.legLabel("tsc-nba-bos-dal-2026-11-30-219pt5", "tsc-nba-bos-dal-2026-11-30"), "219pt5");
+assert.strictEqual(app.legLabel("crossd-abc", "crossd-abc"), "crossd-abc");
+
+// group index decodes; missing gi column (v1 files) stays null
+const colsG = JSON.parse(JSON.stringify(cols)); colsG.gi = [3, 3, 1, 2, 4, 5];
+assert.strictEqual(app.decodeColumnar(colsG)[0].gi, 3);
+assert.strictEqual(rows[0].gi, null);
+
+// mergeLeg: traded leg uses markets row; zero-volume leg falls back to shard base
+const detailLeg = { rid: "7", mt: "16:20:09-05:00", k: "2", vol: [50, 5, 0, 0, 0, 0], bid: [0.1, 0.2], off: [0, 0], trp: [0.4, 0.6],
+  tape: { n: 2, qv: 55, dv: 27.5, f: 1000, l: 2000, hi: 0.6, lo: 0.4, big: [2000, 0.5, 40], t0: 1000, dt: [0, 1000], p: [0.4, 0.6], q: [15, 40] } };
+const tradedLeg = app.mergeLeg("s1", detailLeg, rows[2]);
+assert.strictEqual(tradedLeg.traded, true);
+assert.strictEqual(tradedLeg.d, "Mid");
+const zeroLeg = app.mergeLeg("s2", { ...detailLeg, tape: undefined, base: { d: "Over 20.5", m: "2027-01-01", oi: 100, cv: 0, sp: 0.5 } }, null);
+assert.strictEqual(zeroLeg.traded, false);
+assert.strictEqual(zeroLeg.d, "Over 20.5");
+assert.strictEqual(zeroLeg.n, 0);
+
+// DMR field rows: all 21 columns in file order
+const fieldRows = app.dmrFieldRows(tradedLeg, "2026-12-01");
+assert.strictEqual(fieldRows.length, 21);
+assert.deepStrictEqual(fieldRows[0], ["Report ID", "7", "text"]);
+assert.deepStrictEqual(fieldRows[8], ["Trade Volume", 50, "num"]);
+assert.deepStrictEqual(fieldRows[9], ["Block Volume", 5, "num"]);
+assert.strictEqual(fieldRows[20][0], "Settlement Price");
+
+// tape decode: offsets become absolute ms, dollar value derived
+const tape = app.decodeTape(detailLeg.tape);
+assert.strictEqual(tape.length, 2);
+assert.strictEqual(tape[1].ms, 2000);
+assert.ok(Math.abs(tape[1].dv - 24) < 1e-9);
+
+// ET formatting renders the exchange timezone label
+assert.ok(app.fmtTimeET(1764622800000).endsWith(" ET"));
+
 console.log("app.js pure-function tests: ALL PASS");

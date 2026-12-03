@@ -148,6 +148,18 @@
     <p class="muted small" id="resultsFootnote"></p>
   </section>
 
+  <!-- Market detail dialog: legs, full Daily Market Report fields, trades -->
+  <dialog id="detailDialog" aria-labelledby="detailTitle">
+    <div class="detail-head">
+      <div class="detail-head-text">
+        <h2 id="detailTitle">Market details</h2>
+        <p id="detailMeta" class="muted small"></p>
+      </div>
+      <button id="detailClose" type="button" class="btn btn-secondary btn-small">✕ Close</button>
+    </div>
+    <div id="detailBody"><p class="muted">Loading…</p></div>
+  </dialog>
+
   <!-- Methodology -->
   <section class="card methodology">
     <details>
@@ -155,7 +167,8 @@
       <div class="method-body">
         <p>A scheduled GitHub Actions job downloads the newest CSVs behind Polymarket Exchange's <a href="https://www.polymarketexchange.com/daily-market-report.html" target="_blank" rel="noopener">Daily Market Report</a> and <a href="https://www.polymarketexchange.com/time-and-sales.html" target="_blank" rel="noopener">Time &amp; Sales</a> pages (each page publishes a manifest listing one CSV per trade date), joins them on contract symbol, and redeploys this page with a fresh <code>data/markets.json</code>.</p>
         <ul>
-          <li><strong>One row = one contract (symbol)</strong>, e.g. one outcome of an event — the granularity the exchange reports at. Only contracts that traded in the session are listed.</li>
+          <li><strong>One row = one contract (symbol)</strong>, e.g. one outcome of an event — the granularity the exchange reports at. Only contracts that traded in the session are listed. <strong>Click any market</strong> to open its detail view: every leg of the market with all 21 Daily Market Report fields, plus that leg's Time &amp; Sales trades (most recent 200 stored per leg; busier legs also get 30-minute bars, with a link to the full exchange CSV).</li>
+          <li><strong>Legs:</strong> the reports carry no market ID, so legs are inferred by grouping symbols that share a prefix (the final leg token after the first date in the symbol is dropped — e.g. total/spread ladders and winner outcomes group together; time-window and <code>crossd-*</code> combination contracts stay single). Detail views include legs that did not trade this session. The group key is shown at the top of each detail view.</li>
           <li><strong>$ volume</strong> = sum of <em>Last Price × Last Quantity</em> across every Time &amp; Sales trade. <strong>Contracts</strong> = Daily Market Report total volume (Trade + Block + EFP + EFR + Threshold + Other). Trades, VWAP and Last also come from Time &amp; Sales; description, open interest, maturity and settlement price come from the Daily Market Report.</li>
           <li><strong>Session:</strong> files with the same date cover 17:00 ET → 17:00 ET (e.g. the <code>20261201</code> files cover Nov 30 17:00 ET to Dec 1 17:00 ET). The exchange posts Time &amp; Sales at ~18:00 ET and the Daily Market Report at ~midnight ET.</li>
           <li><strong>Schedule:</strong> automatic runs at 05:45 and 17:45 UTC daily (after midnight ET allowing for daylight saving, plus a retry for late/corrected files). GitHub may delay scheduled runs; the <em>Check for new data</em> button reads the exchange manifests live and tells you if a newer date exists, and <em>Run update on GitHub</em> lets you trigger the same job manually.</li>
