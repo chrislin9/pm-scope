@@ -205,9 +205,80 @@
     return "other";
   }
 
+  /* ------------------------------------------------------- market grouping */
+
+  // Mirror of group_keys() in scripts/build_data.py. Used for carried-over
+  // days built before the processor emitted per-row group indexes (newer
+  // days carry day.groups and this is only a fallback).
+  const SYMBOL_DATE = /^(.*?-(?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4}))(?:-.+)?$/;
+  function buildGroupKeys(symbols) {
+    const syms = [...symbols];
+    const stemCounts = new Map();
+    for (const s of syms) {
+      if (s.startsWith("crossd-") || !s.includes("-")) continue;
+      const stem = s.slice(0, s.lastIndexOf("-"));
+      stemCounts.set(stem, (stemCounts.get(stem) || 0) + 1);
+    }
+    const out = new Map();
+    for (const s of syms) {
+      if (s.startsWith("crossd-")) { out.set(s, s); continue; }
+      const m = s.match(SYMBOL_DATE);
+      if (m) { out.set(s, m[1]); continue; }
+      if (s.includes("-")) {
+        const stem = s.slice(0, s.lastIndexOf("-"));
+        out.set(s, (stemCounts.get(stem) || 0) > 1 ? stem : s);
+      } else out.set(s, s);
+    }
+    return out;
+  }
+
+  // Whole-market totals: one entry per group, summing every leg. Input legs
+  // are {sym, desc, group, usd, contracts, trades, low, high, oi, person, cat}.
+  // Sorted by total dollar volume (the caller re-ranks for other metrics).
+  const round2 = (v) => Math.round(v * 100) / 100;
+  function aggregateMarkets(legs) {
+    const byGroup = new Map();
+    for (const leg of legs) {
+      if (!byGroup.has(leg.group)) byGroup.set(leg.group, []);
+      byGroup.get(leg.group).push(leg);
+    }
+    const markets = [];
+    for (const [group, ls] of byGroup) {
+      let rep = ls[0];
+      for (const l of ls) {
+        if ((l.usd || 0) > (rep.usd || 0) || ((l.usd || 0) === (rep.usd || 0) && l.sym.localeCompare(rep.sym) < 0)) rep = l;
+      }
+      const usd = round2(ls.reduce((a, l) => a + (l.usd || 0), 0));
+      const contracts = round2(ls.reduce((a, l) => a + (l.contracts || 0), 0));
+      const lows = ls.map((l) => l.low).filter((v) => v != null);
+      const highs = ls.map((l) => l.high).filter((v) => v != null);
+      const ois = ls.map((l) => l.oi).filter((v) => v != null);
+      const catCounts = new Map();
+      for (const l of ls) if (l.cat) catCounts.set(l.cat, (catCounts.get(l.cat) || 0) + 1);
+      const maxCatCount = Math.max(0, ...catCounts.values());
+      const topCats = [...catCounts.keys()].filter((c) => catCounts.get(c) === maxCatCount).sort();
+      const persons = [];
+      for (const l of ls) if (l.person && !persons.includes(l.person)) persons.push(l.person);
+      markets.push({
+        group, rep, legs: ls,
+        usd, contracts,
+        trades: ls.reduce((a, l) => a + (l.trades || 0), 0),
+        vwap: contracts > 0 ? usd / contracts : null,
+        low: lows.length ? Math.min(...lows) : null,
+        high: highs.length ? Math.max(...highs) : null,
+        oi: ois.length ? round2(ois.reduce((a, v) => a + v, 0)) : null,
+        cat: topCats.includes(rep.cat) ? rep.cat : (topCats[0] || rep.cat || "other"),
+        persons,
+      });
+    }
+    markets.sort((a, b) => b.usd - a.usd || a.group.localeCompare(b.group));
+    return markets;
+  }
+
   const api = {
     CATEGORIES, categoryLabel, normalize, looksLikeNameLabel, extractPerson,
     expectedCode, buildCodeDict, personFor, personMatches, textMatches, categoryOf,
+    buildGroupKeys, aggregateMarkets,
   };
   root.PMClassify = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

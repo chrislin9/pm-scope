@@ -95,4 +95,42 @@ assert.deepStrictEqual(labels, [...labels].sort((a, b) => a.localeCompare(b)));
 assert.strictEqual(K.categoryLabel("sports"), "Sports");
 assert.strictEqual(K.categoryLabel("bogus"), "Other");
 
+// market grouping mirrors group_keys() in scripts/build_data.py
+const gk = K.buildGroupKeys([
+  "tsc-nba-bos-dal-2026-11-30-219pt5",
+  "asc-nba-den-det-2026-11-30-pos-3pt5",
+  "aec-nfl-car-tb-2026-11-30",
+  "ipcc-2026ipos-canva",
+  "ipcc-2026ipos-stripe",
+  "nclphc-congress-senmajldr-120-chusch",
+  "crossd-a0450fed34889953",
+]);
+assert.strictEqual(gk.get("tsc-nba-bos-dal-2026-11-30-219pt5"), "tsc-nba-bos-dal-2026-11-30");
+assert.strictEqual(gk.get("asc-nba-den-det-2026-11-30-pos-3pt5"), "asc-nba-den-det-2026-11-30");
+assert.strictEqual(gk.get("aec-nfl-car-tb-2026-11-30"), "aec-nfl-car-tb-2026-11-30");
+assert.strictEqual(gk.get("ipcc-2026ipos-canva"), "ipcc-2026ipos");
+assert.strictEqual(gk.get("ipcc-2026ipos-stripe"), "ipcc-2026ipos");
+assert.strictEqual(gk.get("nclphc-congress-senmajldr-120-chusch"), "nclphc-congress-senmajldr-120-chusch");
+assert.strictEqual(gk.get("crossd-a0450fed34889953"), "crossd-a0450fed34889953");
+
+// whole-market aggregation: totals are sums across legs, rep is the biggest leg
+const markets = K.aggregateMarkets([
+  { sym: "m-a-2026-01-01-x", desc: "Leg X", group: "m-a-2026-01-01", usd: 17, contracts: 30, trades: 2, low: 0.5, high: 0.6, oi: 100, person: "Joe Burrow", cat: "sports" },
+  { sym: "m-a-2026-01-01-y", desc: "Leg Y", group: "m-a-2026-01-01", usd: 9, contracts: 10, trades: 1, low: 0.4, high: 0.9, oi: 50, person: "Dak Prescott", cat: "sports" },
+  { sym: "m-b-2026-01-01", desc: "Solo", group: "m-b-2026-01-01", usd: 20, contracts: 20, trades: 3, low: 0.2, high: 0.3, oi: null, person: "", cat: "culture" },
+]);
+assert.strictEqual(markets.length, 2);
+assert.strictEqual(markets[0].group, "m-a-2026-01-01"); // sorted by total usd desc (26 > 20)
+assert.strictEqual(markets[0].usd, 26);
+assert.strictEqual(markets[0].contracts, 40);
+assert.strictEqual(markets[0].trades, 3);
+assert.strictEqual(markets[0].rep.sym, "m-a-2026-01-01-x");
+assert.strictEqual(markets[0].low, 0.4);
+assert.strictEqual(markets[0].high, 0.9);
+assert.strictEqual(markets[0].oi, 150);
+assert.ok(Math.abs(markets[0].vwap - 26 / 40) < 1e-9);
+assert.deepStrictEqual(markets[0].persons, ["Joe Burrow", "Dak Prescott"]);
+assert.strictEqual(markets[0].legs.length, 2);
+assert.strictEqual(markets[1].oi, null); // all legs null -> null, not 0
+
 console.log("classify.js pure-function tests: ALL PASS");

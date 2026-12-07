@@ -3,7 +3,7 @@
   "use strict";
 
   // Row layout written by scripts/build_data.py (COLUMNS).
-  const C = { sym: 0, desc: 1, usd: 2, contracts: 3, trades: 4, vwap: 5, low: 6, high: 7, last: 8, oi: 9, settle: 10, gshard: 11 };
+  const C = { sym: 0, desc: 1, usd: 2, contracts: 3, trades: 4, vwap: 5, low: 6, high: 7, last: 8, oi: 9, settle: 10, gshard: 11, group: 12 };
   const COMBO_PREFIX = "crossd-";
   const TOKEN_KEY = "pmscope.githubToken";
   const UPSTREAM_DEFAULT = "https://www.polymarketexchange.com";
@@ -13,7 +13,8 @@
   const els = {
     status: $("status"), banner: $("banner"), bannerMsg: $("bannerMsg"),
     threshold: $("threshold"), thresholdUnit: $("thresholdUnit"), chips: document.querySelectorAll(".chips button"),
-    seg: document.querySelectorAll(".seg button"), topN: $("topN"), date: $("date"), product: $("product"), category: $("category"),
+    seg: document.querySelectorAll("#metricSeg button"), levelSeg: document.querySelectorAll(".level-seg button"), levelHint: $("levelHint"),
+    topN: $("topN"), date: $("date"), product: $("product"), category: $("category"),
     search: $("search"), searchScope: $("searchScope"), searchHint: $("searchHint"),
     peopleBar: $("peopleBar"), legsAll: $("legsAll"), peopleResults: $("peopleResults"),
     minVol: $("minVol"), combos: $("combos"),
@@ -31,7 +32,7 @@
   };
 
   const state = {
-    threshold: 10000, metric: "usd", topN: 100, date: "", product: "", category: "",
+    threshold: 10000, metric: "usd", level: "legs", topN: 100, date: "", product: "", category: "",
     q: "", scope: "all", legsAll: false, min: 0, combos: false,
     sort: null, dir: "desc", leg: null, legShard: null,
   };
@@ -42,6 +43,7 @@
   let allMatches = [];  // every row passing the filters (before top-N)
   let codeDict = new Map();   // symbol person-code -> full name (see classify.js)
   let metaBySym = new Map();  // symbol -> {person, cat, hay} for the loaded day
+  let marketRows = [];        // whole-market pseudo-rows (leg sums), same layout as day.rows
 
   // ------------------------------------------------------------------ formatting
   const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
@@ -85,6 +87,7 @@
     const p = new URLSearchParams(location.search);
     const t = parseNum(p.get("t") ?? ""); if (t > 0) state.threshold = t;
     if (p.get("m") === "contracts") state.metric = "contracts";
+    if (p.get("lvl") === "market") state.level = "markets";
     const n = parseInt(p.get("n"), 10); if ([25, 50, 100, 250, 500, 1000].includes(n)) state.topN = n;
     state.date = p.get("d") || "";
     state.product = p.get("p") || "";
@@ -103,6 +106,7 @@
     const p = new URLSearchParams();
     if (state.threshold !== 10000) p.set("t", String(state.threshold));
     if (state.metric !== "usd") p.set("m", state.metric);
+    if (state.level === "markets") p.set("lvl", "market");
     if (state.topN !== 100) p.set("n", String(state.topN));
     if (state.date && index && state.date !== index.latest) p.set("d", state.date);
     if (state.product) p.set("p", state.product);
@@ -129,6 +133,14 @@
     els.minVol.value = nf2.format(state.min);
     els.combos.checked = state.combos;
     syncSearchScope();
+    syncLevel();
+  }
+
+  function syncLevel() {
+    els.levelSeg.forEach((b) => b.setAttribute("aria-checked", String(b.dataset.l === state.level)));
+    els.levelHint.textContent = state.level === "markets"
+      ? "Threshold applies to the sum of all legs in each market."
+      : "Threshold applies to each leg on its own.";
   }
 
   function syncSearchScope() {
@@ -181,6 +193,47 @@
         hay: K.normalize(`${it.sym} ${it.desc} ${person}`),
       });
     }
+    buildMarketRows();
+  }
+
+  // Whole-market pseudo-rows: each market's legs summed (classify.js), in the
+  // same positional layout as day.rows so table/chart/KPI code is shared.
+  // The representative leg (largest dollar volume) supplies the title, the
+  // click target, and the group shard. Group keys come from the processor's
+  // per-row group index, falling back to recomputed keys for older days.
+  function buildMarketRows() {
+    const hasGroups = Array.isArray(day.groups) && day.rows.length > 0 && day.rows[0].length > C.group;
+    const fallback = hasGroups ? null : K.buildGroupKeys(day.rows.map((r) => r[C.sym]));
+    const sizeByGroup = new Map();
+    if (hasGroups && Array.isArray(day.group_sizes)) {
+      day.groups.forEach((g, i) => sizeByGroup.set(g, day.group_sizes[i]));
+    }
+    const legs = day.rows.map((r) => {
+      const meta = metaBySym.get(r[C.sym]);
+      return {
+        sym: r[C.sym], desc: r[C.desc], row: r,
+        group: hasGroups ? day.groups[r[C.group]] : fallback.get(r[C.sym]),
+        usd: r[C.usd] || 0, contracts: r[C.contracts] || 0, trades: r[C.trades] || 0,
+        low: r[C.low], high: r[C.high], oi: r[C.oi],
+        person: meta?.person || "", cat: meta?.cat || "other",
+      };
+    });
+    marketRows = K.aggregateMarkets(legs).map((m) => {
+      const pseudo = [
+        m.rep.sym, m.rep.desc, m.usd, m.contracts, m.trades,
+        m.vwap == null ? null : +m.vwap.toFixed(4), m.low, m.high, null,
+        m.oi, null, m.rep.row[C.gshard], m.rep.row[C.group] ?? null,
+      ];
+      pseudo._group = m.group;
+      pseudo._cat = m.cat;
+      pseudo._persons = m.persons;
+      pseudo._legSyms = m.legs.map((l) => l.sym);
+      pseudo._legsTraded = m.legs.length;
+      pseudo._legsTotal = sizeByGroup.get(m.group) ?? m.legs.length;
+      pseudo._hasTotal = sizeByGroup.has(m.group);
+      pseudo._matchedPersons = [];
+      return pseudo;
+    });
   }
 
   function buildProductOptions() {
@@ -216,26 +269,55 @@
     const t = state.threshold;
     const q = state.q.trim();
     const includeCombos = state.combos || state.product === "crossd";
+    const marketsMode = state.level === "markets";
+    const source = marketsMode ? marketRows : day.rows;
     const matches = [];
     let sum = 0;
-    for (const r of day.rows) {
+    for (const r of source) {
+      // In whole-market mode r is a market total: the threshold tests the
+      // SUM of its legs, so a market can be excluded even when every leg
+      // on its own is below the threshold.
       const v = metricVal(r);
       if (!(v < t) || v < state.min) continue;
       if (!includeCombos && isCombo(r)) continue;
       if (state.product && product(r[C.sym]) !== state.product) continue;
-      const meta = metaBySym.get(r[C.sym]);
-      if (state.category && meta?.cat !== state.category) continue;
-      if (q) {
-        const hit = state.scope === "people"
-          ? K.personMatches(meta?.person, q)
-          : K.textMatches(meta?.hay || "", q);
-        if (!hit) continue;
+      if (marketsMode) {
+        if (state.category && r._cat !== state.category) continue;
+        if (q) {
+          // A market matches when any of its legs matches.
+          let hit = false;
+          const matchedPersons = [];
+          for (const sym of r._legSyms) {
+            const meta = metaBySym.get(sym);
+            const legHit = state.scope === "people"
+              ? K.personMatches(meta?.person, q)
+              : K.textMatches(meta?.hay || "", q);
+            if (legHit) {
+              hit = true;
+              if (meta?.person && !matchedPersons.includes(meta.person)) matchedPersons.push(meta.person);
+              if (state.scope !== "people") break;
+            }
+          }
+          r._matchedPersons = matchedPersons;
+          if (!hit) continue;
+        }
+      } else {
+        const meta = metaBySym.get(r[C.sym]);
+        if (state.category && meta?.cat !== state.category) continue;
+        if (q) {
+          const hit = state.scope === "people"
+            ? K.personMatches(meta?.person, q)
+            : K.textMatches(meta?.hay || "", q);
+          if (!hit) continue;
+        }
       }
       matches.push(r);
       sum += v;
     }
-    // Rows are stored by dollar volume; re-rank when measuring contracts.
-    if (state.metric !== "usd") matches.sort((a, b) => metricVal(b) - metricVal(a) || a[C.sym].localeCompare(b[C.sym]));
+    // Rank by the chosen measure (leg rows arrive dollar-sorted; market
+    // totals and the contracts measure need an explicit sort).
+    matches.sort((a, b) => metricVal(b) - metricVal(a)
+      || (a._group || a[C.sym]).localeCompare(b._group || b[C.sym]));
     matchCount = matches.length;
     allMatches = matches;
     view = matches.slice(0, state.topN);
@@ -250,9 +332,10 @@
     const dayTotal = state.metric === "usd" ? tot.usd : tot.contracts;
     const tLabel = fmtMetricCompact(state.threshold);
 
-    els.kpiCountLabel.textContent = `Markets under ${tLabel}`;
+    els.kpiCountLabel.textContent = `${state.level === "markets" ? "Markets" : "Legs"} under ${tLabel}`;
     els.kpiCount.textContent = nf0.format(matches);
     const scope = [
+      state.level === "markets" && "whole-market totals (all legs summed)",
       state.category && `category ${K.categoryLabel(state.category)}`,
       state.product && `product ${state.product}`,
       state.q && (state.scope === "people" ? `person “${state.q}”` : `matching “${state.q}”`),
@@ -284,7 +367,6 @@
     } else {
       parts.push("no Daily Market Report available");
     }
-    if (day.volume_check) parts.push(`DMR/T&S contract volumes match for ${nf0.format(day.volume_check.matched)} of ${nf0.format(day.volume_check.matched + day.volume_check.mismatched)} markets`);
     parts.push(`built ${fmtTime(day.generated)}`);
     els.footMeta.textContent = parts.join(" · ") + ".";
   }
@@ -328,7 +410,7 @@
         if (v >= histBins[i].lo) { histBins[i].n++; histBins[i].sum += v; break; }
       }
     }
-    els.chartTitle.textContent = `How the ${nf0.format(matchCount)} markets under ${fmtMetricCompact(t)} are distributed`;
+    els.chartTitle.textContent = `How the ${nf0.format(matchCount)} ${state.level === "markets" ? "markets" : "legs"} under ${fmtMetricCompact(t)} are distributed`;
     els.chartSub.textContent = `Number of markets in each ${metricNoun()} band on ${fmtDate(day.date)}. Hover a column for details.`;
     if (!matchCount) { els.chart.innerHTML = `<div class="chart-empty">No markets match the current filters.</div>`; return; }
 
@@ -407,8 +489,11 @@
 
   function renderTable() {
     const metricKey = state.metric;
-    els.tableTitle.textContent = `Top ${nf0.format(view.length)} of ${nf0.format(matchCount)} markets under ${fmtMetricCompact(state.threshold)}`;
-    els.tableSub.textContent = `Ranked by ${metricNoun()} for ${fmtDate(day.date)}. Click a market to see all of its legs and trades; click a column header to re-sort.`;
+    const noun = state.level === "markets" ? "markets" : "legs";
+    els.tableTitle.textContent = `Top ${nf0.format(view.length)} of ${nf0.format(matchCount)} ${noun} under ${fmtMetricCompact(state.threshold)}`;
+    els.tableSub.textContent = state.level === "markets"
+      ? `One row per market, ranked by total ${metricNoun()} summed across all of its legs for ${fmtDate(day.date)} — a market is listed only when that SUM is under your threshold, even if every leg alone would pass. The title is the market's largest leg; click it to see all legs and trades.`
+      : `Ranked by ${metricNoun()} for ${fmtDate(day.date)}. Click a market to see all of its legs and trades; click a column header to re-sort.`;
     els.table.querySelectorAll("th").forEach((th) => {
       const k = th.dataset.k;
       const active = (state.sort || metricKey) === k;
@@ -427,16 +512,29 @@
       const volCell = (key, text) => key === metricKey
         ? `<td class="num volcell">${text}<div class="meter" title="${fmtPct(v / t)} of threshold"><span style="width:${pct}%"></span></div></td>`
         : `<td class="num">${text}</td>`;
-      const meta = metaBySym.get(r[C.sym]);
+      const isMarket = state.level === "markets" && !!r._group;
+      const meta = isMarket ? null : metaBySym.get(r[C.sym]);
       const shownTitle = title(r);
       // Name the leg's person when the description itself doesn't
       // (e.g. "40.5 Passing TDs" -> Joe Burrow, recovered from the symbol code).
-      const personLine = meta?.person && !K.normalize(shownTitle).includes(K.normalize(meta.person))
-        ? `<div class="m-person">${esc(meta.person)}</div>` : "";
+      // Whole-market rows name the people matched inside the market instead.
+      let personLine = "";
+      if (isMarket) {
+        const names = (state.scope === "people" && state.q.trim() ? r._matchedPersons : []) || [];
+        if (names.length) {
+          const shown = names.slice(0, 3).join(", ") + (names.length > 3 ? ` +${names.length - 3} more` : "");
+          personLine = `<div class="m-person">${esc(shown)}</div>`;
+        }
+      } else if (meta?.person && !K.normalize(shownTitle).includes(K.normalize(meta.person))) {
+        personLine = `<div class="m-person">${esc(meta.person)}</div>`;
+      }
+      const symLine = isMarket
+        ? `${esc(r._group)} · whole market · ${nf0.format(r._legsTraded)} traded leg${r._legsTraded === 1 ? "" : "s"}${r._hasTotal && r._legsTotal !== r._legsTraded ? ` of ${nf0.format(r._legsTotal)}` : ""}`
+        : esc(r[C.sym]);
       return `<tr data-sym="${esc(r[C.sym])}">
         <td class="num rank">${rank}</td>
-        <td class="market">${personLine}<button type="button" class="linkish m-title">${esc(shownTitle)}</button><div class="m-sym">${esc(r[C.sym])}</div></td>
-        <td><span class="tag">${esc(product(r[C.sym]))}</span><div class="cat-line">${esc(K.categoryLabel(meta?.cat))}</div></td>
+        <td class="market">${personLine}<button type="button" class="linkish m-title">${esc(shownTitle)}</button><div class="m-sym">${symLine}</div></td>
+        <td><span class="tag">${esc(product(r[C.sym]))}</span><div class="cat-line">${esc(K.categoryLabel(isMarket ? r._cat : meta?.cat))}</div></td>
         ${volCell("usd", fmtMoney(r[C.usd]))}
         ${volCell("contracts", fmtCount(r[C.contracts]))}
         <td class="num">${nf0.format(r[C.trades])}</td>
@@ -448,25 +546,37 @@
     }).join("");
     els.empty.textContent = state.scope === "people" && state.q.trim()
       ? "No traded legs for that name match the current filters. Try just the last name, or tick “Include legs that didn't trade” above to search every leg."
-      : "No markets match. Try raising the threshold or clearing filters.";
+      : state.level === "markets"
+        ? "No markets match — note the threshold here tests each market's TOTAL across all its legs. Try raising it, or switch Volume per back to Each leg."
+        : "No markets match. Try raising the threshold or clearing filters.";
     els.empty.hidden = view.length > 0;
   }
 
   function downloadCsv() {
-    const head = ["rank", "symbol", "description", "product", "category", "person", "dollar_volume", "contracts", "trades", "vwap", "low", "high", "last", "open_interest", "settlement_price"];
     const q = (s) => /[",\n]/.test(String(s ?? "")) ? `"${String(s).replace(/"/g, '""')}"` : String(s ?? "");
-    const lines = [head.join(",")].concat(view.map((r, i) => {
-      const meta = metaBySym.get(r[C.sym]);
-      return [
-        i + 1, r[C.sym], isCombo(r) ? "Combination Multi-Category Outcome Contracts" : r[C.desc], product(r[C.sym]),
-        K.categoryLabel(meta?.cat), meta?.person || "",
-        r[C.usd], r[C.contracts], r[C.trades], r[C.vwap], r[C.low], r[C.high], r[C.last], r[C.oi], r[C.settle],
-      ].map(q).join(",");
-    }));
+    let head, lines;
+    if (state.level === "markets") {
+      head = ["rank", "market", "representative_leg", "description", "product", "category", "people", "legs_traded", "legs_total", "dollar_volume_total", "contracts_total", "trades_total", "vwap", "low", "high", "open_interest_total"];
+      lines = [head.join(",")].concat(view.map((r, i) => [
+        i + 1, r._group || r[C.sym], r[C.sym], isCombo(r) ? "Combination Multi-Category Outcome Contracts" : r[C.desc], product(r[C.sym]),
+        K.categoryLabel(r._cat), (r._persons || []).join("; "), r._legsTraded ?? "", r._hasTotal ? r._legsTotal : "",
+        r[C.usd], r[C.contracts], r[C.trades], r[C.vwap], r[C.low], r[C.high], r[C.oi],
+      ].map(q).join(",")));
+    } else {
+      head = ["rank", "symbol", "description", "product", "category", "person", "dollar_volume", "contracts", "trades", "vwap", "low", "high", "last", "open_interest", "settlement_price"];
+      lines = [head.join(",")].concat(view.map((r, i) => {
+        const meta = metaBySym.get(r[C.sym]);
+        return [
+          i + 1, r[C.sym], isCombo(r) ? "Combination Multi-Category Outcome Contracts" : r[C.desc], product(r[C.sym]),
+          K.categoryLabel(meta?.cat), meta?.person || "",
+          r[C.usd], r[C.contracts], r[C.trades], r[C.vwap], r[C.low], r[C.high], r[C.last], r[C.oi], r[C.settle],
+        ].map(q).join(",");
+      }));
+    }
     const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `polymarket-us-${day.date}-under-${state.threshold}-${state.metric}.csv`;
+    a.download = `polymarket-us-${day.date}-under-${state.threshold}-${state.metric}${state.level === "markets" ? "-markets" : ""}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
@@ -522,7 +632,13 @@
     box.innerHTML = `<p class="people-status">Loading every leg for ${esc(fmtDate(date))}… (one-time per date)</p>`;
     ensureLegIndex().then((legs) => {
       if (req !== peopleReq || !day || day.date !== date || state.scope !== "people" || !state.legsAll) return;
-      const inTable = new Set(allMatches.map((r) => r[C.sym]));
+      // Legs already represented in the table (in whole-market mode, every
+      // traded leg of a listed market counts as represented).
+      const inTable = new Set();
+      for (const r of allMatches) {
+        if (state.level === "markets" && r._legSyms) r._legSyms.forEach((s) => inTable.add(s));
+        else inTable.add(r[C.sym]);
+      }
       const hits = legs.filter((l) => !inTable.has(l.sym)
         && (!state.category || l.cat === state.category)
         && (!state.product || product(l.sym) === state.product)
@@ -807,7 +923,6 @@
     const dmr = detail.shard.dmr;
     const anchor = detail.shard.anchor_ms;
     const rel = (k) => L(leg, k) == null ? null : anchor + L(leg, k);
-    const sameDay = dmr && !dmr.fallback;
     const kvNum = (k) => esc(L(leg, k) == null ? "–" : fmtCount(L(leg, k)));
     const dmrRows = dmr ? `
       <dt>Report ID</dt><dd>${esc(L(leg, "report_id") ?? "–")}</dd>
@@ -841,8 +956,7 @@
       <dt>First trade</dt><dd>${esc(rel("first_ms") ? fmtMs(rel("first_ms")) + " ET" : "–")}</dd>
       <dt>Last trade</dt><dd>${esc(rel("last_ms") ? fmtMs(rel("last_ms")) + " ET" : "–")}</dd>
       ${lo != null ? `<dt>Low / high trade</dt><dd>${fmtPriceRaw(lo)} / ${fmtPriceRaw(hi)}</dd>` : ""}
-      ${last != null ? `<dt>Last price</dt><dd>${fmtPriceRaw(last)}</dd>` : ""}
-      ${sameDay && L(leg, "trade_volume") != null && L(leg, "trades") > 0 ? `<dt>Matches report volume</dt><dd>${Math.abs((L(leg, "trade_volume") || 0) - (L(leg, "contracts") || 0)) < 1e-3 ? "yes" : "no"}</dd>` : ""}`;
+      ${last != null ? `<dt>Last price</dt><dd>${fmtPriceRaw(last)}</dd>` : ""}`;
 
     const tasEntry = day.sources?.tas;
     const dmrSrc = dmr;
@@ -1279,6 +1393,10 @@
     els.seg.forEach((b) => b.addEventListener("click", () => {
       if (state.metric === b.dataset.m) return;
       state.metric = b.dataset.m; state.sort = null; syncControls(); render();
+    }));
+    els.levelSeg.forEach((b) => b.addEventListener("click", () => {
+      if (state.level === b.dataset.l) return;
+      state.level = b.dataset.l; state.sort = null; syncLevel(); render();
     }));
     els.topN.addEventListener("change", () => { state.topN = Number(els.topN.value); render(); });
     els.product.addEventListener("change", () => { state.product = els.product.value; render(); });

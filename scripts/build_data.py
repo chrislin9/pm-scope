@@ -19,7 +19,9 @@ we read instead of scraping the (JavaScript-rendered) HTML.
 Output (under ``<out>/data``):
 
 * ``index.json`` - the days available and where they came from.
-* ``<date>.json`` - one row per listed market (symbol) with volume stats.
+* ``<date>.json`` - one row per listed leg (symbol) with volume stats, plus
+  the day's market ``groups``/``group_sizes`` so the dashboard can total all
+  legs of a market (each row carries its group index).
 * ``<date>/g/<n>.json`` - market groups ("markets" and their legs) with every
   Daily Market Report column per leg, sharded by group.
 * ``<date>/t/<n>.json`` - per-leg trades (the most recent ``--trades-cap``; older
@@ -77,6 +79,7 @@ COLUMNS = [
     "open_interest",  # from the Daily Market Report (null if unavailable)
     "settle",  # settlement price from the Daily Market Report
     "group_shard",  # which data/<date>/g/<n>.json holds this market's legs
+    "group",  # index into the day's "groups" list (the market this leg belongs to)
 ]
 
 # Daily Market Report columns kept per leg: (output name, CSV header, type).
@@ -410,27 +413,14 @@ def build_day(base: str, date: str, tas_entry: dict, dmr_choice: tuple[str, dict
 
     dmr_legs: dict[str, tuple] = {}
     dmr_meta = None
-    volume_check = None
     if dmr_choice:
         dmr_date, dmr_entry = dmr_choice
         log(f"{date}: reading Daily Market Report {dmr_entry['filename']}")
         dmr_legs = stream_csv(file_url(base, DMR, dmr_entry), read_daily_market_report)["legs"]
         dmr_meta = source_info(dmr_entry, dmr_date)
         dmr_meta["fallback"] = dmr_date != date
-        if dmr_date == date:
-            # Same trade date: DMR contract volume should equal the T&S total.
-            iv = DMR_IDX["trade_volume"]
-            mismatched = sum(
-                1 for s, a in agg.items()
-                if s not in dmr_legs or dmr_legs[s][iv] is None or abs(dmr_legs[s][iv] - a[0]) > 1e-4
-            )
-            dmr_traded = {s for s, v in dmr_legs.items() if (v[iv] or 0) > 0}
-            volume_check = {
-                "matched": len(agg) - mismatched,
-                "mismatched": mismatched,
-                "dmr_only": len(dmr_traded - set(agg)),
-            }
-            log(f"{date}: DMR volume check {volume_check}")
+        # No DMR/Time & Sales cross-check: ranking uses each leg's dollar
+        # volume as built, without verifying DMR contract volumes match.
 
     # Which symbols get published: every single (non-combo) contract in either
     # report, plus combination contracts above the dollar-volume floor.
@@ -438,6 +428,12 @@ def build_day(base: str, date: str, tas_entry: dict, dmr_choice: tuple[str, dict
     published = {s for s in agg if not is_combo(s)} | {s for s in dmr_legs if not is_combo(s)} | listed_combos
     groups = group_keys(published)
     gshard = {g: fnv1a(g) % GROUP_SHARDS for g in set(groups.values())}
+    # Market list for whole-market queries in the dashboard: rows carry an
+    # index into this list, with the published leg count per market.
+    group_list = sorted(set(groups.values()))
+    group_idx = {g: i for i, g in enumerate(group_list)}
+    size_counts = collections.Counter(groups.values())
+    group_sizes = [size_counts[g] for g in group_list]
 
     # ---- market list
     rows = []
@@ -462,6 +458,7 @@ def build_day(base: str, date: str, tas_entry: dict, dmr_choice: tuple[str, dict
             sym, desc, rnd(usd, 2), rnd(qty, 2), n,
             rnd(usd / qty if qty else None, 4), rnd(low, 4), rnd(high, 4), rnd(last, 4),
             leg[i_oi] if leg else None, leg[i_set] if leg else None, gshard[groups[sym]],
+            group_idx[groups[sym]],
         ])
     rows.sort(key=lambda r: (-r[2], r[0]))
 
@@ -535,11 +532,12 @@ def build_day(base: str, date: str, tas_entry: dict, dmr_choice: tuple[str, dict
         "shards": {"group": GROUP_SHARDS, "trade": TRADE_SHARDS if keep_trades else 0},
         "trades_cap": cap if keep_trades else 0,
         "trades_skipped": tas["skipped"],
-        "volume_check": volume_check,
         "combo_min_usd": combo_min,
         "totals": totals,
         "columns": COLUMNS,
         "rows": rows,
+        "groups": group_list,
+        "group_sizes": group_sizes,
     }
     write_json(os.path.join(data_dir, f"{date}.json"), day)
     return index_entry(day)

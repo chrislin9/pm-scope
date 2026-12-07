@@ -13,8 +13,9 @@ Data comes from the exchange's public reports, refreshed by a scheduled GitHub A
 
 A trade date runs 5 PM–5 PM ET. Both index pages are JavaScript shells over
 `/files/<report>/manifest.json`, so the builder reads those manifests and streams the CSVs
-(~640 MB and ~90 MB per day) without storing them. On every build it checks that DMR contract
-volume equals the Time & Sales total for each market.
+(~640 MB and ~90 MB per day) without storing them. Ranking simply uses each leg's built
+dollar volume; the builder does not cross-check Daily Market Report contract volumes
+against Time & Sales.
 
 ## Market drill-down
 
@@ -89,6 +90,12 @@ Tick *Rebuild even if the upstream reports haven't changed* to force a rebuild o
   Finance & economics, Tech & AI, Weather & climate, Other). The reports publish no category,
   so it is derived in the browser from each symbol's product/league tokens
   ([classify.js](site/classify.js)); combination contracts count as Other. Products are listed A–Z.
+- **Volume per** chooses what the threshold applies to. *Each leg* (default) lists legs whose
+  own volume is below the threshold. *Whole market* lists one row per market, ranked by the
+  total volume summed across all of its legs — a market appears only when that sum is below
+  the threshold, even if every leg alone would pass (e.g. legs of $600 + $600 fail a $1,000
+  whole-market query). It works with either measure (dollars or contracts) and with the
+  category, product, and search filters; a market matches a search when any of its legs does.
 - **Search** has two scopes. *All text* matches symbol + description as before. *People in legs*
   matches only each leg's named person — a last name is enough (`burrow`, `towns`, `trump`) —
   including legs whose description is just a line ("40.5 Passing TDs"), where the name is

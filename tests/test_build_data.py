@@ -29,7 +29,9 @@ DMR_HEADER = (
 
 DMR_CSV = "\n".join([
     DMR_HEADER,
-    '1,2026-12-01,tsc-x-a-b-2026-11-30-10pt5,2027-01-01,16:20:09-05:00,1,"Over 10.5, total",1000,30,5,0,0,0,0,0.1,0.2,0,0,0,0,0.15',
+    # DMR trade volume (999) deliberately disagrees with Time & Sales (30):
+    # the builder must not cross-check the two reports.
+    '1,2026-12-01,tsc-x-a-b-2026-11-30-10pt5,2027-01-01,16:20:09-05:00,1,"Over 10.5, total",1000,999,5,0,0,0,0,0.1,0.2,0,0,0,0,0.15',
     '2,2026-12-01,tsc-x-a-b-2026-11-30-20pt5,2027-01-01,16:20:09-05:00,2,Over 20.5,2000,0,0,0,0,0,0,0.1,0.2,0,0,0,0,0.50',
 ]) + "\n"
 
@@ -112,7 +114,7 @@ class TestParsers(unittest.TestCase):
         leg = dmr["legs"]["tsc-x-a-b-2026-11-30-10pt5"]
         self.assertEqual(leg[bd.DMR_IDX["report_id"]], 1)
         self.assertEqual(leg[bd.DMR_IDX["description"]], "Over 10.5, total")
-        self.assertEqual(leg[bd.DMR_IDX["trade_volume"]], 30)
+        self.assertEqual(leg[bd.DMR_IDX["trade_volume"]], 999)
         self.assertEqual(leg[bd.DMR_IDX["block_volume"]], 5)
         self.assertEqual(leg[bd.DMR_IDX["open_interest"]], 1000)
         self.assertEqual(leg[bd.DMR_IDX["settle"]], 0.15)
@@ -206,9 +208,15 @@ class TestManifestAndBuild(unittest.TestCase):
             self.assertEqual([r[sym_i] for r in day["rows"]], ["tsc-x-a-b-2026-11-30-10pt5"])
             self.assertEqual(day["rows"][0][desc_i], "Over 10.5, total")
             self.assertAlmostEqual(day["rows"][0][usd_i], 17.0)
-            # DMR trade volume (30) equals the Time & Sales total for the leg;
-            # the combo has no DMR row, so it counts as the one mismatch.
-            self.assertEqual(day["volume_check"], {"matched": 1, "mismatched": 1, "dmr_only": 0})
+            # No DMR/Time & Sales cross-check is recorded any more, even
+            # though the fixture's DMR volume (999) disagrees with TAS (30).
+            self.assertNotIn("volume_check", day)
+            # Market grouping for whole-market queries: group list + sizes,
+            # and each row carries its group index (appended column).
+            self.assertEqual(bd.COLUMNS[-1], "group")
+            self.assertEqual(day["groups"], ["tsc-x-a-b-2026-11-30"])
+            self.assertEqual(day["group_sizes"], [2])  # traded + zero-volume leg
+            self.assertEqual(day["rows"][0][bd.COLUMNS.index("group")], 0)
             self.assertEqual(day["totals"]["combos"]["count"], 1)
             self.assertEqual(day["totals"]["combos"]["included"], 0)
 

@@ -49,10 +49,19 @@
 
       <div class="field">
         <span class="label" id="metricLabel">Measure</span>
-        <div class="seg" role="radiogroup" aria-labelledby="metricLabel">
+        <div class="seg" id="metricSeg" role="radiogroup" aria-labelledby="metricLabel">
           <button type="button" role="radio" data-m="usd" aria-checked="true">Dollars</button>
           <button type="button" role="radio" data-m="contracts" aria-checked="false">Contracts</button>
         </div>
+      </div>
+
+      <div class="field">
+        <span class="label" id="levelLabel">Volume per</span>
+        <div class="seg level-seg" role="radiogroup" aria-labelledby="levelLabel">
+          <button type="button" role="radio" data-l="legs" aria-checked="true">Each leg</button>
+          <button type="button" role="radio" data-l="markets" aria-checked="false">Whole market</button>
+        </div>
+        <span id="levelHint" class="field-hint"></span>
       </div>
 
       <div class="field">
