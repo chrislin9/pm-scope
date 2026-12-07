@@ -1,30 +1,39 @@
 name: Update dashboard data
 
-# Fetches the newest Polymarket Exchange Daily Market Report + Time & Sales
-# CSVs, rebuilds data/markets.json, and deploys the static dashboard to
-# GitHub Pages. The dashboard's "Run update on GitHub" button links to this
-# workflow (Run workflow = workflow_dispatch below).
+# Runs the unit tests, rebuilds the dashboard data with
+# scripts/build_data.py, and deploys the static site in site/ to GitHub
+# Pages. This is the same builder and site as update.yml (which runs more
+# often); this workflow is kept as a tested, manually dispatchable path.
+# Both share the "pages" concurrency group, so deploys never overlap.
 #
-# Schedule (UTC): the exchange posts the Daily Market Report at ~midnight ET
-# (04:00/05:00 UTC depending on DST) and Time & Sales at ~18:00 ET for the
-# session that ended 17:00 ET. 05:45 UTC therefore catches the new trade date
-# every day; 17:45 UTC retries late postings and picks up corrected files.
+# History: this workflow previously built a single data/markets.json for
+# the former root-level dashboard (index.html + assets/) via a --date flag
+# and stdout date that the current builder no longer provides, and its
+# Python tests targeted that builder's old API. The builder now writes a
+# rolling window of per-day files under <out>/data (see README), so the
+# steps below mirror update.yml. The old business_date dispatch input has
+# no equivalent in the rolling-window builder and was replaced by force.
+#
+# Schedule (UTC): the exchange posts Time & Sales ~6:30 PM ET and the
+# Daily Market Report ~11 PM-midnight ET. Runs are cheap when nothing
+# changed: the builder compares upstream ETags and reports changed=false,
+# which skips the deploy.
 on:
   schedule:
     - cron: "45 5 * * *"
     - cron: "45 17 * * *"
   workflow_dispatch:
     inputs:
-      business_date:
-        description: "Optional trade date YYYY-MM-DD (leave blank for latest)"
-        required: false
-        type: string
+      force:
+        description: "Rebuild the latest day even if upstream hasn't changed"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
-      - "index.html"
-      - "assets/**"
+      - "site/**"
       - "scripts/**"
+      - "tests/**"
       - ".github/workflows/update-dashboard.yml"
 
 permissions:
@@ -39,9 +48,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
-      business_date: ${{ steps.data.outputs.business_date }}
+      changed: ${{ steps.data.outputs.changed }}
+      latest: ${{ steps.data.outputs.latest }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -55,38 +65,39 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
           node tests/app.test.js
+          node tests/classify.test.js
 
-      - name: Build market data from Polymarket Exchange reports
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build site and data
         id: data
         env:
-          BUSINESS_DATE: ${{ inputs.business_date }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+          ALWAYS_DEPLOY: ${{ github.event_name == 'push' && '--always-deploy' || '' }}
         run: |
-          if [ -n "$BUSINESS_DATE" ]; then
-            DATE="$(python scripts/build_data.py --out _site/data --date "$BUSINESS_DATE")"
-          else
-            DATE="$(python scripts/build_data.py --out _site/data)"
-          fi
-          echo "business_date=$DATE" >> "$GITHUB_OUTPUT"
-          echo "Built trade date: $DATE"
+          mkdir -p _site
+          cp -R site/. _site/
+          python scripts/build_data.py \
+            --out _site \
+            --prev-url "${{ steps.pages.outputs.base_url }}" \
+            $FORCE $ALWAYS_DEPLOY
 
-      - name: Assemble site
+      - name: Summary
         run: |
-          cp index.html _site/
-          cp -R assets _site/
-          ls -lh _site _site/data
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-        with:
-          enablement: true
+          echo "### Latest trade date: ${{ steps.data.outputs.latest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Days rebuilt: ${{ steps.data.outputs.builds }} · deploy: ${{ steps.data.outputs.changed }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Pages artifact
+        if: steps.data.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
   deploy:
     needs: build
+    if: needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -99,5 +110,5 @@ jobs:
       - name: Report
         run: |
           echo "### Dashboard updated :telescope:" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Trade date: \`${{ needs.build.outputs.business_date }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Trade date: \`${{ needs.build.outputs.latest }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Site: ${{ steps.deployment.outputs.page_url }}" >> "$GITHUB_STEP_SUMMARY"

@@ -8,12 +8,15 @@
   const TOKEN_KEY = "pmscope.githubToken";
   const UPSTREAM_DEFAULT = "https://www.polymarketexchange.com";
 
+  const K = globalThis.PMClassify; // site/classify.js: person + category + matching
   const $ = (id) => document.getElementById(id);
   const els = {
     status: $("status"), banner: $("banner"), bannerMsg: $("bannerMsg"),
     threshold: $("threshold"), thresholdUnit: $("thresholdUnit"), chips: document.querySelectorAll(".chips button"),
-    seg: document.querySelectorAll(".seg button"), topN: $("topN"), date: $("date"), product: $("product"),
-    search: $("search"), minVol: $("minVol"), combos: $("combos"),
+    seg: document.querySelectorAll(".seg button"), topN: $("topN"), date: $("date"), product: $("product"), category: $("category"),
+    search: $("search"), searchScope: $("searchScope"), searchHint: $("searchHint"),
+    peopleBar: $("peopleBar"), legsAll: $("legsAll"), peopleResults: $("peopleResults"),
+    minVol: $("minVol"), combos: $("combos"),
     kpiCount: $("kpiCount"), kpiCountLabel: $("kpiCountLabel"), kpiCountNote: $("kpiCountNote"),
     kpiVol: $("kpiVol"), kpiVolNote: $("kpiVolNote"), kpiShare: $("kpiShare"), kpiShareNote: $("kpiShareNote"),
     kpiDay: $("kpiDay"), kpiDayNote: $("kpiDayNote"),
@@ -28,7 +31,8 @@
   };
 
   const state = {
-    threshold: 10000, metric: "usd", topN: 100, date: "", product: "", q: "", min: 0, combos: false,
+    threshold: 10000, metric: "usd", topN: 100, date: "", product: "", category: "",
+    q: "", scope: "all", legsAll: false, min: 0, combos: false,
     sort: null, dir: "desc", leg: null, legShard: null,
   };
   let index = null;     // data/index.json
@@ -36,6 +40,8 @@
   let view = [];        // rows currently listed (after top-N)
   let matchCount = 0;
   let allMatches = [];  // every row passing the filters (before top-N)
+  let codeDict = new Map();   // symbol person-code -> full name (see classify.js)
+  let metaBySym = new Map();  // symbol -> {person, cat, hay} for the loaded day
 
   // ------------------------------------------------------------------ formatting
   const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
@@ -82,7 +88,11 @@
     const n = parseInt(p.get("n"), 10); if ([25, 50, 100, 250, 500, 1000].includes(n)) state.topN = n;
     state.date = p.get("d") || "";
     state.product = p.get("p") || "";
+    const cat = p.get("cat") || "";
+    if (!cat || K.CATEGORIES.some((c) => c.id === cat)) state.category = cat;
     state.q = p.get("q") || "";
+    if (p.get("scope") === "people") state.scope = "people";
+    state.legsAll = p.get("legs") === "1";
     const min = parseNum(p.get("min") ?? ""); if (min >= 0) state.min = min;
     state.combos = p.get("c") === "1";
     state.leg = p.get("leg") || null;
@@ -96,7 +106,10 @@
     if (state.topN !== 100) p.set("n", String(state.topN));
     if (state.date && index && state.date !== index.latest) p.set("d", state.date);
     if (state.product) p.set("p", state.product);
+    if (state.category) p.set("cat", state.category);
     if (state.q) p.set("q", state.q);
+    if (state.scope === "people") p.set("scope", "people");
+    if (state.legsAll) p.set("legs", "1");
     if (state.min > 0) p.set("min", String(state.min));
     if (state.combos) p.set("c", "1");
     if (state.leg && state.legShard != null) { p.set("leg", state.leg); p.set("gs", String(state.legShard)); }
@@ -111,8 +124,20 @@
     els.seg.forEach((b) => b.setAttribute("aria-checked", String(b.dataset.m === state.metric)));
     els.topN.value = String(state.topN);
     els.search.value = state.q;
+    els.searchScope.value = state.scope;
+    els.legsAll.checked = state.legsAll;
     els.minVol.value = nf2.format(state.min);
     els.combos.checked = state.combos;
+    syncSearchScope();
+  }
+
+  function syncSearchScope() {
+    const ppl = state.scope === "people";
+    els.search.placeholder = ppl ? "Person, e.g. Mahomes, Towns, Trump" : "Symbol or description, e.g. nba, bitcoin";
+    els.searchHint.textContent = ppl
+      ? "Matches only the named person of each leg — a last name is enough. The table covers legs that traded; use the box below for every leg."
+      : "";
+    els.peopleBar.hidden = !ppl;
   }
 
   // -------------------------------------------------------------------- data
@@ -135,8 +160,27 @@
   async function loadDay(date) {
     const entry = index.days.find((d) => d.date === date);
     day = await getJson(`data/${date}.json?v=${encodeURIComponent(entry?.generated || Date.now())}`);
+    buildRowMeta();
     buildProductOptions();
+    buildCategoryOptions();
+    legIndexCache.clear();
     renderMeta();
+  }
+
+  // Person, category, and normalized search text per row, computed once per
+  // day (classify.js). Code dictionary is shared with the leg drill-down.
+  function buildRowMeta() {
+    const items = day.rows.map((r) => ({ sym: r[C.sym], desc: r[C.desc] }));
+    codeDict = K.buildCodeDict(items);
+    metaBySym = new Map();
+    for (const it of items) {
+      const person = K.personFor(it.sym, it.desc, codeDict);
+      metaBySym.set(it.sym, {
+        person,
+        cat: K.categoryOf(it.sym, it.desc),
+        hay: K.normalize(`${it.sym} ${it.desc} ${person}`),
+      });
+    }
   }
 
   function buildProductOptions() {
@@ -147,18 +191,30 @@
       counts.set(p, (counts.get(p) || 0) + 1);
     }
     if (day.totals.combos?.included) counts.set("crossd", day.totals.combos.included);
-    const opts = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const opts = [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
     els.product.innerHTML = `<option value="">All products</option>` +
       opts.map(([p, n]) => `<option value="${esc(p)}">${esc(p)}${p === "crossd" ? " (combos)" : ""} · ${nf0.format(n)}</option>`).join("");
     if (state.product && !counts.has(state.product)) state.product = "";
     els.product.value = state.product;
   }
 
+  function buildCategoryOptions() {
+    const counts = new Map();
+    for (const r of day.rows) {
+      if (isCombo(r)) continue;
+      const c = metaBySym.get(r[C.sym])?.cat || "other";
+      counts.set(c, (counts.get(c) || 0) + 1);
+    }
+    els.category.innerHTML = `<option value="">All categories</option>` +
+      K.CATEGORIES.map((c) => `<option value="${c.id}">${esc(c.label)} · ${nf0.format(counts.get(c.id) || 0)}</option>`).join("");
+    if (state.category && !K.CATEGORIES.some((c) => c.id === state.category)) state.category = "";
+    els.category.value = state.category;
+  }
+
   // ------------------------------------------------------------------ compute
   function compute() {
     const t = state.threshold;
-    const q = state.q.trim().toLowerCase();
-    const terms = q ? q.split(/\s+/) : [];
+    const q = state.q.trim();
     const includeCombos = state.combos || state.product === "crossd";
     const matches = [];
     let sum = 0;
@@ -167,9 +223,13 @@
       if (!(v < t) || v < state.min) continue;
       if (!includeCombos && isCombo(r)) continue;
       if (state.product && product(r[C.sym]) !== state.product) continue;
-      if (terms.length) {
-        const hay = (r[C.sym] + " " + r[C.desc]).toLowerCase();
-        if (!terms.every((w) => hay.includes(w))) continue;
+      const meta = metaBySym.get(r[C.sym]);
+      if (state.category && meta?.cat !== state.category) continue;
+      if (q) {
+        const hit = state.scope === "people"
+          ? K.personMatches(meta?.person, q)
+          : K.textMatches(meta?.hay || "", q);
+        if (!hit) continue;
       }
       matches.push(r);
       sum += v;
@@ -192,8 +252,12 @@
 
     els.kpiCountLabel.textContent = `Markets under ${tLabel}`;
     els.kpiCount.textContent = nf0.format(matches);
-    const scope = [state.product && `product ${state.product}`, state.q && `matching “${state.q}”`, state.min > 0 && `at least ${fmtMetricCompact(state.min)}`]
-      .filter(Boolean).join(", ");
+    const scope = [
+      state.category && `category ${K.categoryLabel(state.category)}`,
+      state.product && `product ${state.product}`,
+      state.q && (state.scope === "people" ? `person “${state.q}”` : `matching “${state.q}”`),
+      state.min > 0 && `at least ${fmtMetricCompact(state.min)}`,
+    ].filter(Boolean).join(", ");
     els.kpiCountNote.textContent = (scope ? scope + " · " : "") + (state.combos || state.product === "crossd" ? "incl. combos" : "excl. combos");
     els.kpiVol.textContent = fmtMetricCompact(sum);
     els.kpiVolNote.textContent = metricNoun();
@@ -204,6 +268,7 @@
 
     renderChart();
     renderTable();
+    renderPeopleStrip();
     writeUrl();
   }
 
@@ -362,10 +427,16 @@
       const volCell = (key, text) => key === metricKey
         ? `<td class="num volcell">${text}<div class="meter" title="${fmtPct(v / t)} of threshold"><span style="width:${pct}%"></span></div></td>`
         : `<td class="num">${text}</td>`;
+      const meta = metaBySym.get(r[C.sym]);
+      const shownTitle = title(r);
+      // Name the leg's person when the description itself doesn't
+      // (e.g. "40.5 Passing TDs" -> Joe Burrow, recovered from the symbol code).
+      const personLine = meta?.person && !K.normalize(shownTitle).includes(K.normalize(meta.person))
+        ? `<div class="m-person">${esc(meta.person)}</div>` : "";
       return `<tr data-sym="${esc(r[C.sym])}">
         <td class="num rank">${rank}</td>
-        <td class="market"><button type="button" class="linkish m-title">${esc(title(r))}</button><div class="m-sym">${esc(r[C.sym])}</div></td>
-        <td><span class="tag">${esc(product(r[C.sym]))}</span></td>
+        <td class="market">${personLine}<button type="button" class="linkish m-title">${esc(shownTitle)}</button><div class="m-sym">${esc(r[C.sym])}</div></td>
+        <td><span class="tag">${esc(product(r[C.sym]))}</span><div class="cat-line">${esc(K.categoryLabel(meta?.cat))}</div></td>
         ${volCell("usd", fmtMoney(r[C.usd]))}
         ${volCell("contracts", fmtCount(r[C.contracts]))}
         <td class="num">${nf0.format(r[C.trades])}</td>
@@ -375,22 +446,106 @@
         <td class="num">${fmtCount(r[C.oi])}</td>
       </tr>`;
     }).join("");
+    els.empty.textContent = state.scope === "people" && state.q.trim()
+      ? "No traded legs for that name match the current filters. Try just the last name, or tick “Include legs that didn't trade” above to search every leg."
+      : "No markets match. Try raising the threshold or clearing filters.";
     els.empty.hidden = view.length > 0;
   }
 
   function downloadCsv() {
-    const head = ["rank", "symbol", "description", "product", "dollar_volume", "contracts", "trades", "vwap", "low", "high", "last", "open_interest", "settlement_price"];
+    const head = ["rank", "symbol", "description", "product", "category", "person", "dollar_volume", "contracts", "trades", "vwap", "low", "high", "last", "open_interest", "settlement_price"];
     const q = (s) => /[",\n]/.test(String(s ?? "")) ? `"${String(s).replace(/"/g, '""')}"` : String(s ?? "");
-    const lines = [head.join(",")].concat(view.map((r, i) => [
-      i + 1, r[C.sym], isCombo(r) ? "Combination Multi-Category Outcome Contracts" : r[C.desc], product(r[C.sym]),
-      r[C.usd], r[C.contracts], r[C.trades], r[C.vwap], r[C.low], r[C.high], r[C.last], r[C.oi], r[C.settle],
-    ].map(q).join(",")));
+    const lines = [head.join(",")].concat(view.map((r, i) => {
+      const meta = metaBySym.get(r[C.sym]);
+      return [
+        i + 1, r[C.sym], isCombo(r) ? "Combination Multi-Category Outcome Contracts" : r[C.desc], product(r[C.sym]),
+        K.categoryLabel(meta?.cat), meta?.person || "",
+        r[C.usd], r[C.contracts], r[C.trades], r[C.vwap], r[C.low], r[C.high], r[C.last], r[C.oi], r[C.settle],
+      ].map(q).join(",");
+    }));
     const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = `polymarket-us-${day.date}-under-${state.threshold}-${state.metric}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  // -------------------------------------------------- people: search every leg
+  // The table lists legs that traded. In People scope the strip can also scan
+  // the day's market-group shards, so a person whose legs didn't trade (or
+  // traded above the threshold) is still findable. Built lazily per date.
+  const legIndexCache = new Map(); // date -> Promise<leg[]>
+  let peopleReq = 0;
+
+  function ensureLegIndex() {
+    const date = day.date;
+    if (!legIndexCache.has(date)) {
+      legIndexCache.set(date, (async () => {
+        const nShards = day.shards?.group || index.days.find((d) => d.date === date)?.shards?.group || 128;
+        const shards = await Promise.all(Array.from({ length: nShards }, (_, n) => getShard("g", date, n)));
+        const items = [];
+        shards.forEach((shard, gs) => {
+          const col = Object.fromEntries(shard.columns.map((c, i) => [c, i]));
+          for (const [group, legs] of Object.entries(shard.groups)) {
+            for (const leg of legs) {
+              items.push({
+                sym: leg[col.symbol], desc: leg[col.description] || "", group, gs,
+                trades: leg[col.trades] || 0, usd: leg[col.usd] || 0,
+              });
+            }
+          }
+        });
+        const dict = new Map(codeDict);
+        for (const [code, name] of K.buildCodeDict(items)) if (!dict.has(code)) dict.set(code, name);
+        for (const it of items) {
+          it.person = K.personFor(it.sym, it.desc, dict);
+          it.cat = K.categoryOf(it.sym, it.desc);
+        }
+        return items;
+      })().catch((e) => { legIndexCache.delete(date); throw e; }));
+    }
+    return legIndexCache.get(date);
+  }
+
+  function renderPeopleStrip() {
+    if (state.scope !== "people") return;
+    const req = ++peopleReq; // invalidate any in-flight load from an older render
+    const box = els.peopleResults;
+    const q = state.q.trim();
+    if (!state.legsAll) { box.innerHTML = ""; return; }
+    if (!q) {
+      box.innerHTML = `<p class="people-status">Type a name above to search every leg, including legs that didn't trade.</p>`;
+      return;
+    }
+    const date = day.date;
+    box.innerHTML = `<p class="people-status">Loading every leg for ${esc(fmtDate(date))}… (one-time per date)</p>`;
+    ensureLegIndex().then((legs) => {
+      if (req !== peopleReq || !day || day.date !== date || state.scope !== "people" || !state.legsAll) return;
+      const inTable = new Set(allMatches.map((r) => r[C.sym]));
+      const hits = legs.filter((l) => !inTable.has(l.sym)
+        && (!state.category || l.cat === state.category)
+        && (!state.product || product(l.sym) === state.product)
+        && K.personMatches(l.person, state.q.trim()));
+      hits.sort((a, b) => (b.usd || 0) - (a.usd || 0) || a.sym.localeCompare(b.sym));
+      if (!hits.length) {
+        box.innerHTML = `<p class="people-status">No other legs for “${esc(q)}” on ${esc(fmtDate(date))} beyond the table below.</p>`;
+        return;
+      }
+      const markets = new Set(hits.map((l) => l.group)).size;
+      const shown = hits.slice(0, 60);
+      const label = (l) => {
+        const text = l.desc && !K.normalize(l.desc).includes(K.normalize(l.person)) ? l.desc : l.sym;
+        return text.length > 90 ? text.slice(0, 90) + "…" : text;
+      };
+      box.innerHTML =
+        `<p class="people-status">${nf0.format(hits.length)} more leg${hits.length === 1 ? "" : "s"} for “${esc(q)}” across ${nf0.format(markets)} market${markets === 1 ? "" : "s"}, including legs that didn't trade. Click one to open its market.${hits.length > shown.length ? ` Showing the top ${shown.length} by dollar volume.` : ""}</p>` +
+        `<div class="people-chips">${shown.map((l) =>
+          `<button type="button" data-sym="${esc(l.sym)}" data-gs="${l.gs}"><span class="p-name">${esc(l.person)}</span> · ${esc(label(l))} <span class="p-meta">${l.trades > 0 ? `${esc(fmtMoney(l.usd))} · ${nf0.format(l.trades)} trades` : "no trades"}</span></button>`).join("")}</div>`;
+    }).catch((e) => {
+      if (req !== peopleReq) return;
+      box.innerHTML = `<p class="people-status">Couldn't load every leg: ${esc(e.message)}. Traded legs in the table below are unaffected.</p>`;
+    });
   }
 
   // ------------------------------------------------------------ market drill-down
@@ -493,7 +648,16 @@
     const traded = legs.filter((l) => L(l, "trades") > 0).length;
     const hasOI = legs.some((l) => L(l, "open_interest") != null);
     const combo = detail.key.startsWith(COMBO_PREFIX);
-    els.dKicker.innerHTML = `<span class="tag">${esc(product(detail.key))}</span>
+    // Person per leg (day dictionary + codes learned from this market's legs)
+    // and normalized search text, so the leg filter finds people by name even
+    // when a leg's description is just a line ("40.5 Passing TDs").
+    const legItems = legs.map((l) => ({ sym: L(l, "symbol"), desc: L(l, "description") || "" }));
+    const legDict = new Map(codeDict);
+    for (const [code, name] of K.buildCodeDict(legItems)) if (!legDict.has(code)) legDict.set(code, name);
+    detail.legPersons = new Map(legItems.map((it) => [it.sym, K.personFor(it.sym, it.desc, legDict)]));
+    detail.legHay = new Map(legItems.map((it) => [it.sym, K.normalize(`${it.sym} ${it.desc} ${detail.legPersons.get(it.sym)}`)]));
+    const cat = K.categoryLabel(K.categoryOf(detail.key, legItems[0]?.desc || ""));
+    els.dKicker.innerHTML = `<span class="tag">${esc(product(detail.key))}</span><span class="tag">${esc(cat)}</span>
       <span>${combo ? "Combination contract" : `Market · ${nf0.format(legs.length)} leg${legs.length === 1 ? "" : "s"} (${nf0.format(traded)} traded)`}</span>
       <span>· Trade date ${esc(fmtDate(detail.date))}</span>`;
     els.dGroup.textContent = legs.length > 1 ? detail.key : "";
@@ -530,7 +694,7 @@
           <button type="button" class="btn" id="legsCsv">Download legs CSV</button>
         </div>
         ${legs.length > 8 ? `<div class="legs-tools">
-          <input type="search" id="legFilter" placeholder="Filter legs, e.g. a player or line" aria-label="Filter legs" value="${esc(detail.filter)}">
+          <input type="search" id="legFilter" placeholder="Filter legs by person, e.g. a player's last name" aria-label="Filter legs" value="${esc(detail.filter)}">
           <label class="check-line" style="margin:0"><input type="checkbox" id="tradedOnly" ${detail.tradedOnly ? "checked" : ""}> Only legs that traded</label>
           <span class="note" id="legCount" style="margin:0"></span>
         </div>` : ""}
@@ -542,13 +706,13 @@
   }
 
   function legRows() {
-    const q = detail.filter.trim().toLowerCase();
-    const terms = q ? q.split(/\s+/) : [];
+    const q = detail.filter.trim();
     let rows = detail.legs.filter((l) => {
       if (detail.tradedOnly && !(L(l, "trades") > 0) && L(l, "symbol") !== detail.sel) return false;
-      if (!terms.length) return true;
-      const hay = `${L(l, "symbol")} ${L(l, "description")}`.toLowerCase();
-      return terms.every((w) => hay.includes(w));
+      if (!q) return true;
+      const sym = L(l, "symbol");
+      return K.personMatches(detail.legPersons?.get(sym), q)
+        || K.textMatches(detail.legHay?.get(sym) || "", q);
     });
     const col = LEG_TABLE.find((c) => c.k === detail.sort);
     if (col) {
@@ -573,7 +737,10 @@
       const cells = cols.map((c) => {
         if (c.k === "leg") {
           const suffix = legSuffix(l);
-          return `<td class="legcell" title="${esc(legDesc(l))}"><div class="m-title clamp">${esc(legDesc(l))}</div><div class="m-sym">${esc(suffix)}</div></td>`;
+          const person = detail.legPersons?.get(sym);
+          const personLine = person && !K.normalize(legDesc(l)).includes(K.normalize(person))
+            ? `<div class="m-person">${esc(person)}</div>` : "";
+          return `<td class="legcell" title="${esc(legDesc(l))}">${personLine}<div class="m-title clamp">${esc(legDesc(l))}</div><div class="m-sym">${esc(suffix)}</div></td>`;
         }
         const html = c.cell ? c.cell(l) : esc(c.f(L(l, c.k)));
         return `<td class="${c.num ? "num" : ""}">${html}</td>`;
@@ -1115,6 +1282,13 @@
     }));
     els.topN.addEventListener("change", () => { state.topN = Number(els.topN.value); render(); });
     els.product.addEventListener("change", () => { state.product = els.product.value; render(); });
+    els.category.addEventListener("change", () => { state.category = els.category.value; render(); });
+    els.searchScope.addEventListener("change", () => { state.scope = els.searchScope.value; syncSearchScope(); render(); });
+    els.legsAll.addEventListener("change", () => { state.legsAll = els.legsAll.checked; render(); });
+    els.peopleResults.addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-sym]");
+      if (b) openDetail(b.dataset.sym, Number(b.dataset.gs));
+    });
     let sTimer;
     els.search.addEventListener("input", () => { clearTimeout(sTimer); sTimer = setTimeout(() => { state.q = els.search.value; render(); }, 200); });
     els.minVol.addEventListener("change", () => { const v = parseNum(els.minVol.value); state.min = v >= 0 ? v : 0; syncControls(); render(); });

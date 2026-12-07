@@ -69,13 +69,25 @@
       </div>
 
       <div class="field">
+        <label for="category">Category</label>
+        <select id="category"><option value="">All categories</option></select>
+      </div>
+
+      <div class="field">
         <label for="product">Product</label>
         <select id="product"><option value="">All products</option></select>
       </div>
 
       <div class="field grow">
         <label for="search">Search</label>
-        <input id="search" type="search" placeholder="Symbol or description, e.g. nba, bitcoin" autocomplete="off">
+        <div class="search-row">
+          <input id="search" type="search" placeholder="Symbol or description, e.g. nba, bitcoin" autocomplete="off">
+          <select id="searchScope" aria-label="Search in">
+            <option value="all">All text</option>
+            <option value="people">People in legs</option>
+          </select>
+        </div>
+        <span id="searchHint" class="field-hint"></span>
       </div>
 
       <div class="field">
@@ -86,6 +98,11 @@
       <div class="field check">
         <label><input id="combos" type="checkbox"> Include combos</label>
       </div>
+    </section>
+
+    <section id="peopleBar" class="people-bar" hidden>
+      <label class="check-line"><input id="legsAll" type="checkbox"> Include legs that didn't trade — search every leg for this name</label>
+      <div id="peopleResults" aria-live="polite"></div>
     </section>
 
     <section class="kpis" aria-label="Summary">
@@ -217,6 +234,7 @@
     <div class="drawer-body" id="dBody"></div>
   </dialog>
 
+  <script src="classify.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

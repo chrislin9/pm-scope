@@ -85,6 +85,16 @@ Tick *Rebuild even if the upstream reports haven't changed* to force a rebuild o
 
 - **Threshold** is strict ("under $10,000"), applied to dollar volume or contracts (toggle).
   Threshold, measure, filters, and date are kept in the URL, so links are shareable.
+- **Category and Product** filters narrow the list (Sports, Politics, Culture, Crypto,
+  Finance & economics, Tech & AI, Weather & climate, Other). The reports publish no category,
+  so it is derived in the browser from each symbol's product/league tokens
+  ([classify.js](site/classify.js)); combination contracts count as Other. Products are listed A–Z.
+- **Search** has two scopes. *All text* matches symbol + description as before. *People in legs*
+  matches only each leg's named person — a last name is enough (`burrow`, `towns`, `trump`) —
+  including legs whose description is just a line ("40.5 Passing TDs"), where the name is
+  recovered from the symbol's person code. Tick *Include legs that didn't trade* to also scan
+  every leg in the day's market shards. The same person matching powers the leg filter inside
+  a market's detail view.
 - **Combination contracts** (`crossd-*`, multi-leg parlays with opaque IDs) are about 90% of all traded
   symbols, so they're hidden by default. Turning on *Include combos* adds those with at least $1,000
   of dollar volume. Smaller ones appear only in the day totals.

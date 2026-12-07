@@ -1,9 +1,19 @@
-"""Unit tests for scripts/build_data.py using tiny in-memory CSV fixtures.
+"""Unit tests for scripts/build_data.py (schema 2) using tiny in-memory fixtures.
 
 Run: python3 -m unittest discover -s tests -v
+
+These tests were rewritten when the builder moved from the single
+``data/markets.json`` output to the per-day index/rows/shards layout that
+``site/app.js`` consumes. The old function names (``parse_dmr``,
+``aggregate_ts``, ``group_key``, ...) no longer exist; the current API is
+``read_daily_market_report``, ``aggregate_time_and_sales``, ``group_keys``,
+``TimestampParser``, ``load_manifest`` (file:// works), and ``main``.
 """
+import csv
 import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,166 +29,196 @@ DMR_HEADER = (
 
 DMR_CSV = "\n".join([
     DMR_HEADER,
-    '1,2026-12-01,aaa-one,2027-01-01,16:20:09-05:00,1,"Alpha market, yes?",1000,100,5,0,0,0,0,0.1,0.2,0,0,0,0,0.15',
-    '2,2026-12-01,bbb-two,2027-01-01,16:20:09-05:00,1,Beta market,2000,0,0,0,0,0,0,0.1,0.2,0,0,0,0,0.50',
-    '3,2026-12-01,ccc-three,2027-01-01,16:20:09-05:00,1,Gamma market,500,40,0,0,0,0,0,0.1,0.2,0,0,0,0,0.25',
+    '1,2026-12-01,tsc-x-a-b-2026-11-30-10pt5,2027-01-01,16:20:09-05:00,1,"Over 10.5, total",1000,30,5,0,0,0,0,0.1,0.2,0,0,0,0,0.15',
+    '2,2026-12-01,tsc-x-a-b-2026-11-30-20pt5,2027-01-01,16:20:09-05:00,2,Over 20.5,2000,0,0,0,0,0,0,0.1,0.2,0,0,0,0,0.50',
 ]) + "\n"
 
-TS_CSV = "\n".join([
+TAS_CSV = "\n".join([
     "Transaction Time,Symbol,Last Price,Last Quantity",
-    "2026-11-30T17:00:00-05:00,aaa-one,0.50,10",
-    "2026-11-30T17:01:00-05:00,aaa-one,0.60,20",
-    "2026-11-30T17:02:00-05:00,ccc-three,0.25,40",
+    "2026-11-30T17:00:00-05:00,tsc-x-a-b-2026-11-30-10pt5,0.50,10",
+    "2026-11-30T17:01:00-05:00,tsc-x-a-b-2026-11-30-10pt5,0.60,20",
+    "2026-11-30T17:02:00-05:00,crossd-abc123,0.10,5",
     "bad,row",
-    "2026-12-01T16:59:59-05:00,zzz-ts-only,0.10,5",
 ]) + "\n"
+
+
+def reader(text: str):
+    return csv.reader(io.StringIO(text))
 
 
 class TestHelpers(unittest.TestCase):
-    def test_file_business_date(self):
-        self.assertEqual(bd.file_business_date("20261201-daily-market-report.csv"), "2026-12-01")
-        self.assertIsNone(bd.file_business_date("manifest.json"))
-
-    def test_pick_file_latest_and_by_date(self):
-        files = [
-            {"filename": "20251130-daily-market-report.csv"},
-            {"filename": "20261201-daily-market-report.csv"},
-            {"filename": "20261202-daily-market-report.csv"},
-        ]
-        self.assertEqual(bd.pick_file(files, None)["filename"], "20261202-daily-market-report.csv")
-        self.assertEqual(bd.pick_file(files, "2026-12-01")["filename"], "20261201-daily-market-report.csv")
-        self.assertIsNone(bd.pick_file(files, "2020-01-01"))
-
-
-class TestParsers(unittest.TestCase):
-    def test_parse_dmr_keeps_traded_and_sums_volume_columns(self):
-        dmr = bd.parse_dmr(io.StringIO(DMR_CSV))
-        self.assertEqual(dmr["totalRows"], 3)
-        self.assertEqual(set(dmr["contracts"]), {"aaa-one", "ccc-three"})  # zero-volume dropped from traded
-        self.assertEqual(dmr["contracts"]["aaa-one"]["contractVolume"], 105)  # 100 trade + 5 block
-        self.assertEqual(dmr["contracts"]["aaa-one"]["description"], "Alpha market, yes?")
-        # ... but every leg (incl. zero-volume) is kept with all DMR columns.
-        self.assertEqual(set(dmr["allContracts"]), {"aaa-one", "bbb-two", "ccc-three"})
-        rec = dmr["allContracts"]["aaa-one"]
-        self.assertEqual(rec["volumes"], [100, 5, 0, 0, 0, 0])
-        self.assertEqual(rec["reportId"], "1")
-        self.assertEqual(rec["strikePrice"], "1")
-        self.assertEqual(rec["maturityTime"], "16:20:09-05:00")
-
-    def test_aggregate_ts(self):
-        ts = bd.aggregate_ts(io.StringIO(TS_CSV))
-        self.assertEqual(ts["tradeCount"], 4)
-        self.assertEqual(ts["badRows"], 1)
-        e = ts["bySymbol"]["aaa-one"]
-        qty, dollar, count, last = e[0], e[1], e[2], e[3]
-        self.assertAlmostEqual(qty, 30)
-        self.assertAlmostEqual(dollar, 0.5 * 10 + 0.6 * 20)
-        self.assertEqual(count, 2)
-        self.assertAlmostEqual(last, 0.60)
-        self.assertAlmostEqual(e[6], 0.60)  # high
-        self.assertAlmostEqual(e[7], 0.50)  # low
-        self.assertEqual(len(e[9]), 2)      # tape
-        self.assertLess(e[4], e[5])         # first < last ms
-
-    def test_join_sorts_by_dollar_volume_and_counts_orphans(self):
-        dmr = bd.parse_dmr(io.StringIO(DMR_CSV))
-        ts = bd.aggregate_ts(io.StringIO(TS_CSV))
-        markets, dmr_only, ts_only = bd.join_markets(dmr, ts)
-        self.assertEqual([m["symbol"] for m in markets], ["aaa-one", "ccc-three"])
-        self.assertAlmostEqual(markets[0]["dollarVolume"], 17.0)
-        self.assertAlmostEqual(markets[0]["vwap"], 17.0 / 30)
-        self.assertEqual(dmr_only, 0)
-        self.assertEqual(ts_only, 1)
-
-    def test_join_without_ts_gives_null_dollar_volume(self):
-        dmr = bd.parse_dmr(io.StringIO(DMR_CSV))
-        markets, dmr_only, _ = bd.join_markets(dmr, None)
-        self.assertEqual(dmr_only, 2)
-        self.assertTrue(all(m["dollarVolume"] is None for m in markets))
-
-    def test_unexpected_headers_raise(self):
-        with self.assertRaises(ValueError):
-            bd.parse_dmr(io.StringIO("a,b,c\n1,2,3\n"))
-        with self.assertRaises(ValueError):
-            bd.aggregate_ts(io.StringIO("a,b,c\n1,2,3\n"))
-
-
-class TestGrouping(unittest.TestCase):
-    CASES = {
-        "tec-mls-winner-2026-11-07-laf": "tec-mls-winner-2026-11-07",
-        "tsc-nba-bos-dal-2026-11-30-219pt5": "tsc-nba-bos-dal-2026-11-30",
-        "asc-nba-sa-mil-2026-11-30-neg-8pt5": "asc-nba-sa-mil-2026-11-30-neg",
-        "astatc-nfl-car-tb-2026-11-30-td-bucirv-gte1": "astatc-nfl-car-tb-2026-11-30-td-bucirv",
-        "aachc-ufc-heavyw-2026-12-31-champ-serpav": "aachc-ufc-heavyw-2026-12-31-champ",
-        "cpc-btc-above-hr-2026-12-01-0000z-59500": "cpc-btc-above-hr-2026-12-01-0000z",
-        "aec-nfl-car-tb-2026-11-30": "aec-nfl-car-tb-2026-11-30",
-        "cpc-btc-updown-5m-2026-12-01-0545z": "cpc-btc-updown-5m-2026-12-01-0545z",
-        "aec-ebb-det-okc-2026-12-01-dh3": "aec-ebb-det-okc-2026-12-01-dh3",
-        "crossd-a0450fed34889953": "crossd-a0450fed34889953",
-        "gsc-usfedgvmt-by-2026-12-31-2026-12-12": "gsc-usfedgvmt-by-2026-12-31",
-        "nclphc-congress-senmajldr-120-chusch": "nclphc-congress-senmajldr-120-chusch",
-    }
-
-    def test_group_key_cases(self):
-        for symbol, expected in self.CASES.items():
-            self.assertEqual(bd.group_key(symbol), expected, symbol)
-
     def test_fnv1a_vectors(self):
         # Keep in sync with the vectors asserted in tests/app.test.js.
-        self.assertEqual(bd.fnv1a_32(""), 0x811C9DC5)
-        self.assertEqual(bd.fnv1a_32("a"), 0xE40C292C)
-        self.assertEqual(bd.shard_index("tsc-nba-bos-dal-2026-11-30", 64), 60)
-        self.assertEqual(bd.shard_index("tec-mls-winner-2026-11-07", 64), 32)
+        self.assertEqual(bd.fnv1a(""), 0x811C9DC5)
+        self.assertEqual(bd.fnv1a("a"), 0xE40C292C)
+        self.assertEqual(bd.fnv1a("tsc-nba-bos-dal-2026-11-30") % 64, 60)
+        self.assertEqual(bd.fnv1a("tec-mls-winner-2026-11-07") % 64, 32)
 
+    def test_num_rnd_combo(self):
+        self.assertEqual(bd.num("2.5"), 2.5)
+        self.assertIsNone(bd.num(""))
+        self.assertIsNone(bd.num(None))
+        self.assertIsNone(bd.rnd(None, 2))
+        self.assertEqual(bd.rnd(2.0, 2), 2)  # integers lose their ".0"
+        self.assertEqual(bd.rnd(2.345, 2), 2.35 if round(2.345, 2) == 2.35 else round(2.345, 2))
+        self.assertTrue(bd.is_combo("crossd-abc"))
+        self.assertFalse(bd.is_combo("tsc-abc"))
 
-class TestTapeAndDetails(unittest.TestCase):
-    def test_parse_ts_ms(self):
+    def test_timestamp_parser(self):
         from datetime import datetime
+        parser = bd.TimestampParser()
         for raw in ["2026-12-01T17:00:00.074403055-05:00",
                     "2026-12-01T17:00:00-04:00",
                     "2026-11-30T17:00:00.5-05:00"]:
             expected = int(datetime.fromisoformat(raw).timestamp() * 1000)
-            self.assertEqual(bd.parse_ts_ms(raw), expected, raw)
-        self.assertIsNone(bd.parse_ts_ms("not-a-time"))
+            self.assertEqual(parser.ms(raw), expected, raw)
+        with self.assertRaises(ValueError):
+            parser.ms("not-a-time")
 
-    def test_tape_cap_keeps_most_recent_and_bars(self):
+
+class TestGrouping(unittest.TestCase):
+    def test_group_keys_date_stem(self):
+        # Market = symbol up to and including its date token (README).
+        out = bd.group_keys({
+            "tsc-nba-bos-dal-2026-11-30-219pt5",
+            "asc-nba-den-det-2026-11-30-pos-3pt5",
+            "aec-nfl-car-tb-2026-11-30",
+            "cpc-btc-updown-5m-2026-12-01-0545z",
+        })
+        self.assertEqual(out["tsc-nba-bos-dal-2026-11-30-219pt5"], "tsc-nba-bos-dal-2026-11-30")
+        self.assertEqual(out["asc-nba-den-det-2026-11-30-pos-3pt5"], "asc-nba-den-det-2026-11-30")
+        self.assertEqual(out["aec-nfl-car-tb-2026-11-30"], "aec-nfl-car-tb-2026-11-30")
+        self.assertEqual(out["cpc-btc-updown-5m-2026-12-01-0545z"], "cpc-btc-updown-5m-2026-12-01")
+
+    def test_group_keys_fallbacks(self):
+        out = bd.group_keys({"ipcc-2026ipos-canva", "ipcc-2026ipos-stripe",
+                             "nclphc-congress-senmajldr-120-chusch", "crossd-a0450fed34889953"})
+        # No date token: siblings share the stem, singles stand alone.
+        self.assertEqual(out["ipcc-2026ipos-canva"], "ipcc-2026ipos")
+        self.assertEqual(out["ipcc-2026ipos-stripe"], "ipcc-2026ipos")
+        self.assertEqual(out["nclphc-congress-senmajldr-120-chusch"],
+                         "nclphc-congress-senmajldr-120-chusch")
+        # Combination contracts are always their own market.
+        self.assertEqual(out["crossd-a0450fed34889953"], "crossd-a0450fed34889953")
+
+
+class TestParsers(unittest.TestCase):
+    def test_read_daily_market_report_keeps_every_leg(self):
+        dmr = bd.read_daily_market_report(reader(DMR_CSV))
+        self.assertEqual(dmr["business_date"], "2026-12-01")
+        # Every leg is kept, including the zero-volume one.
+        self.assertEqual(set(dmr["legs"]),
+                         {"tsc-x-a-b-2026-11-30-10pt5", "tsc-x-a-b-2026-11-30-20pt5"})
+        leg = dmr["legs"]["tsc-x-a-b-2026-11-30-10pt5"]
+        self.assertEqual(leg[bd.DMR_IDX["report_id"]], 1)
+        self.assertEqual(leg[bd.DMR_IDX["description"]], "Over 10.5, total")
+        self.assertEqual(leg[bd.DMR_IDX["trade_volume"]], 30)
+        self.assertEqual(leg[bd.DMR_IDX["block_volume"]], 5)
+        self.assertEqual(leg[bd.DMR_IDX["open_interest"]], 1000)
+        self.assertEqual(leg[bd.DMR_IDX["settle"]], 0.15)
+        self.assertEqual(dmr["legs"]["tsc-x-a-b-2026-11-30-20pt5"][bd.DMR_IDX["trade_volume"]], 0)
+
+    def test_aggregate_time_and_sales(self):
+        tas = bd.aggregate_time_and_sales(reader(TAS_CSV), keep_trades=True, cap=1000)
+        self.assertEqual(tas["rows"], 3)
+        self.assertEqual(tas["skipped"], 1)  # the "bad,row" line
+        # agg layout: [contracts, usd, trades, low, high, last, first_ms, last_ms]
+        qty, usd, count, low, high, last, first_ms, last_ms = tas["agg"]["tsc-x-a-b-2026-11-30-10pt5"]
+        self.assertAlmostEqual(qty, 30)
+        self.assertAlmostEqual(usd, 0.5 * 10 + 0.6 * 20)
+        self.assertEqual(count, 2)
+        self.assertAlmostEqual(low, 0.50)
+        self.assertAlmostEqual(high, 0.60)
+        self.assertAlmostEqual(last, 0.60)
+        self.assertLess(first_ms, last_ms)
+        self.assertEqual(len(tas["trades"]["tsc-x-a-b-2026-11-30-10pt5"]), 2)
+
+    def test_trade_cap_rolls_evicted_trades_into_bars(self):
         rows = ["Transaction Time,Symbol,Last Price,Last Quantity"]
         for i in range(10):
             rows.append(f"2026-11-30T17:{i:02d}:00-05:00,leg-x,{0.1 * (i + 1):.2f},1")
-        ts = bd.aggregate_ts(io.StringIO("\n".join(rows) + "\n"), tape_cap=3)
-        e = ts["bySymbol"]["leg-x"]
-        self.assertEqual(e[2], 10)                     # full count kept
-        self.assertEqual([t[1] for t in e[9]], [0.80, 0.90, 1.00])  # most recent 3
-        leg = bd.leg_detail("leg-x", {
-            "reportId": "9", "maturityTime": "t", "strikePrice": "1",
-            "volumes": [0]*6, "bidRange": [0, 0], "offerRange": [0, 0], "tradeRange": [0, 0],
-            "description": "d", "maturityDate": "m", "openInterest": 0,
-            "contractVolume": 0, "settlementPrice": 0,
-        }, e, traded=True)
-        self.assertEqual(leg["tape"]["n"], 10)
-        self.assertEqual(len(leg["tape"]["dt"]), 3)
-        self.assertIn("bars", leg["tape"])  # truncated -> bars present
+        tas = bd.aggregate_time_and_sales(reader("\n".join(rows) + "\n"), keep_trades=True, cap=3)
+        self.assertEqual(tas["agg"]["leg-x"][2], 10)  # full trade count kept
+        kept = list(tas["trades"]["leg-x"])
+        self.assertEqual([round(p, 2) for _ms, p, _q in kept], [0.80, 0.90, 1.00])  # most recent 3
+        bars = tas["bars"]["leg-x"]
+        self.assertTrue(bars)  # the 7 evicted trades became 5-minute bars
+        self.assertEqual(sum(b[5] for b in bars.values()), 7)
 
-    def test_build_details_shards(self):
-        dmr_csv = "\n".join([
-            DMR_HEADER,
-            '1,2026-12-01,tsc-x-a-b-2026-11-30-10pt5,2027-01-01,16:20:09-05:00,1,Over 10.5,100,50,0,0,0,0,0,0,0,0,0,0,0,0.5',
-            '2,2026-12-01,tsc-x-a-b-2026-11-30-20pt5,2027-01-01,16:20:09-05:00,2,Over 20.5,100,0,0,0,0,0,0,0,0,0,0,0,0,0.5',
-            '3,2026-12-01,crossd-abc123,2027-01-01,16:20:09-05:00,1,Combo,100,5,0,0,0,0,0,0,0,0,0,0,0,1',
-        ]) + "\n"
-        dmr = bd.parse_dmr(io.StringIO(dmr_csv))
-        shards, stats = bd.build_details(dmr, None, 64)
-        idx = bd.shard_index("tsc-x-a-b-2026-11-30", 64)
-        legs = shards[idx]["tsc-x-a-b-2026-11-30"]["legs"]
-        self.assertEqual(set(legs), {"tsc-x-a-b-2026-11-30-10pt5", "tsc-x-a-b-2026-11-30-20pt5"})
-        self.assertNotIn("base", legs["tsc-x-a-b-2026-11-30-10pt5"])       # traded leg
-        self.assertEqual(legs["tsc-x-a-b-2026-11-30-20pt5"]["base"]["d"], "Over 20.5")  # zero-volume leg
-        self.assertEqual(stats["multiLegGroups"], 1)
-        groups, per_row, sizes = bd.assign_groups(
-            [{"symbol": "tsc-x-a-b-2026-11-30-10pt5"}, {"symbol": "crossd-abc123"}], dmr["allContracts"])
-        self.assertEqual(groups[per_row[0]], "tsc-x-a-b-2026-11-30")
-        self.assertEqual(sizes[per_row[0]], 2)   # counts the zero-volume leg too
-        self.assertEqual(sizes[per_row[1]], 1)
+    def test_unexpected_headers_raise(self):
+        with self.assertRaises(ValueError):
+            bd.read_daily_market_report(reader("a,b,c\n1,2,3\n"))
+        with self.assertRaises(ValueError):
+            bd.aggregate_time_and_sales(reader("a,b,c\n1,2,3\n"), keep_trades=False, cap=0)
+
+    def test_pick_dmr_fallback(self):
+        manifest = {"2026-11-30": {"filename": "a.csv"}, "2026-12-02": {"filename": "b.csv"}}
+        self.assertEqual(bd.pick_dmr(manifest, "2026-12-02"), ("2026-12-02", {"filename": "b.csv"}))
+        # Same-day report not out yet: most recent earlier one is used.
+        self.assertEqual(bd.pick_dmr(manifest, "2026-12-01"), ("2026-11-30", {"filename": "a.csv"}))
+        self.assertIsNone(bd.pick_dmr(manifest, "2026-11-01"))
+        self.assertIsNone(bd.pick_dmr({}, "2026-12-01"))
+
+
+class TestManifestAndBuild(unittest.TestCase):
+    """End-to-end over a tiny file:// mirror of the upstream reports."""
+
+    def _mirror(self, root: Path) -> str:
+        tas_dir = root / "files" / "time-and-sales"
+        dmr_dir = root / "files" / "daily-market-report"
+        tas_dir.mkdir(parents=True)
+        dmr_dir.mkdir(parents=True)
+        (tas_dir / "20261201-time-and-sales.csv").write_text(TAS_CSV)
+        (dmr_dir / "20261201-daily-market-report.csv").write_text(DMR_CSV)
+        (tas_dir / "manifest.json").write_text(json.dumps({"files": [
+            {"filename": "20261201-time-and-sales.csv", "eTag": "t1", "lastModified": "2026-12-01", "size": 1},
+            {"filename": "not-a-report.txt"}]}))
+        (dmr_dir / "manifest.json").write_text(json.dumps({"files": [
+            {"filename": "20261201-daily-market-report.csv", "eTag": "d1", "lastModified": "2026-12-02", "size": 1}]}))
+        return root.as_uri()
+
+    def test_load_manifest_parses_dates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._mirror(Path(tmp))
+            manifest = bd.load_manifest(base, bd.TAS)
+            # Only YYYYMMDD-prefixed files become trade dates.
+            self.assertEqual(set(manifest), {"2026-12-01"})
+            self.assertEqual(manifest["2026-12-01"]["eTag"], "t1")
+
+    def test_main_builds_day_index_rows_and_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = self._mirror(root / "mirror")
+            out = root / "site"
+            rc = bd.main(["--out", str(out), "--base", base, "--keep-days", "1"])
+            self.assertEqual(rc, 0)
+
+            index = json.loads((out / "data" / "index.json").read_text())
+            self.assertEqual(index["schema"], bd.SCHEMA_VERSION)
+            self.assertEqual(index["latest"], "2026-12-01")
+            self.assertEqual(len(index["days"]), 1)
+
+            day = json.loads((out / "data" / "2026-12-01.json").read_text())
+            self.assertEqual(day["columns"], bd.COLUMNS)
+            sym_i, desc_i, usd_i = bd.COLUMNS.index("symbol"), bd.COLUMNS.index("description"), bd.COLUMNS.index("usd")
+            # Only traded non-combo legs are listed; the $0.50 combo is below
+            # the $1,000 floor and the zero-volume leg never traded.
+            self.assertEqual([r[sym_i] for r in day["rows"]], ["tsc-x-a-b-2026-11-30-10pt5"])
+            self.assertEqual(day["rows"][0][desc_i], "Over 10.5, total")
+            self.assertAlmostEqual(day["rows"][0][usd_i], 17.0)
+            # DMR trade volume (30) equals the Time & Sales total for the leg;
+            # the combo has no DMR row, so it counts as the one mismatch.
+            self.assertEqual(day["volume_check"], {"matched": 1, "mismatched": 1, "dmr_only": 0})
+            self.assertEqual(day["totals"]["combos"]["count"], 1)
+            self.assertEqual(day["totals"]["combos"]["included"], 0)
+
+            # Group shard holds BOTH legs of the market (traded + zero-volume).
+            shard_no = bd.fnv1a("tsc-x-a-b-2026-11-30") % bd.GROUP_SHARDS
+            shard = json.loads((out / "data" / "2026-12-01" / "g" / f"{shard_no}.json").read_text())
+            legs = shard["groups"]["tsc-x-a-b-2026-11-30"]
+            sym_col = shard["columns"].index("symbol")
+            self.assertEqual({leg[sym_col] for leg in legs},
+                             {"tsc-x-a-b-2026-11-30-10pt5", "tsc-x-a-b-2026-11-30-20pt5"})
 
 
 if __name__ == "__main__":
